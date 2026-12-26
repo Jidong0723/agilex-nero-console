@@ -1358,8 +1358,9 @@ class OperationalSpaceController:
         client_id: str,
         sequence: int,
         target_pose: dict[str, Any],
+        *, web_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Publish one model target directly to the OSC latest-value mailbox.
+        """Publish one target directly to the OSC latest-value mailbox.
 
         This is intentionally a separate ingress from ``osc_command``.  The
         model executor runs on a 50 ms deadline, so it cannot afford the
@@ -1373,8 +1374,11 @@ class OperationalSpaceController:
         """
         entered_ns = time.perf_counter_ns()
         entered_cpu_ns = time.thread_time_ns()
-        result = self._osc.publish_target_nonblocking(
-            str(session_id), str(client_id), int(sequence), dict(target_pose))
+        if web_context and entered_ns >= web_context["deadline_perf_ns"]:
+            result = {"accepted": False, "reason": "web OSC target deadline expired"}
+        else:
+            result = self._osc.publish_target_nonblocking(
+                str(session_id), str(client_id), int(sequence), dict(target_pose))
         published_ns = time.perf_counter_ns()
         published_cpu_ns = time.thread_time_ns()
         accepted = bool(result.get("accepted", False))
@@ -1392,10 +1396,28 @@ class OperationalSpaceController:
                 "mailbox_thread_cpu_ms": (published_cpu_ns-entered_cpu_ns)/1e6,
             },
         }
+        if web_context is not None:
+            context = self._osc_inputs.context(
+                {"id": session_id, "client_id": client_id,
+                 "execution_mode": web_context.get("execution_mode")},
+                str(web_context.get("output_mode") or "cpv"), accepted)
+            self._osc_inputs.append({
+                "session_id": session_id, "client_id": client_id, "sequence": sequence,
+                "type": "track_tcp", "payload": {"target_pose": target_pose},
+            }, context, entered_ns, accepted=accepted, error=result.get("reason"))
         if not accepted:
             response["reason"] = result.get("reason", "OSC target was not accepted")
             response["result"] = result
         return response
+
+    def osc_web_anchor(self, session_id: str, client_id: str) -> dict | None:
+        return self._osc.web_anchor(session_id, client_id)
+
+    def osc_web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:
+        body = {"session_id": session_id, "client_id": client_id,
+                "type": "hold", "payload": {"reason": reason}}
+        return self._observe_osc_input(
+            body, lambda: self._osc.request_web_hold(session_id, client_id, reason))
 
     def osc_fast_state(self) -> dict[str, Any]:
         """Return only the cache required by model feedback refresh.
@@ -1420,7 +1442,8 @@ class OperationalSpaceController:
             "command": dict(servo.get("target_pose") or {}),
             "execution": execution,
             "diagnostics": {"shadow_transport": diagnostics.get("shadow_transport", {"enabled": False}),
-                            "target_mailbox": diagnostics.get("target_mailbox", {})},
+                            "target_mailbox": diagnostics.get("target_mailbox", {}),
+                            "trajectory_state": diagnostics.get("trajectory_state")},
             "target_generation": servo.get("target_generation"),
         }
 

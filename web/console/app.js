@@ -54,7 +54,9 @@
     requestGeneration: 0,
     refreshBusy: false,
     intentBusy: false,
-    intentPending: false,
+    intentMoving: false,
+    intentSequence: 0,
+    intentGesture: 0,
     heartbeatBusy: false,
     heartbeatFailures: 0,
     oscSequence: 0,
@@ -63,6 +65,7 @@
     rightMode: "zy",
     webAdapterActive: false,
     webAdapterSessionId: null,
+    webBinding: null,
     webAdapterEpoch: null,
     connecting: false,
     outputModeBusy: false,
@@ -73,9 +76,6 @@
     picoMappingStatus: "",
     picoRefreshBusy: false,
     picoRefreshSequence: 0,
-    oscAnchor: null,
-    relativePose: { position_m: [0, 0, 0], orientation_xyzw: [0, 0, 0, 1] },
-    lastPoseTick: performance.now(),
     resetPendingUntil: 0,
     keys: new Set(),
     sticks: new Map(),
@@ -394,10 +394,10 @@
     state.requestGeneration += 1;
     state.webAdapterActive = false;
     state.webAdapterSessionId = null;
+    state.webBinding = null;
     state.webAdapterEpoch = null;
-    state.oscAnchor = null;
-    state.intentPending = false;
-    resetInput(false);
+    state.intentMoving = false;
+    resetInput();
   }
 
   function updateOscState(osc, authoritative = false) {
@@ -863,18 +863,15 @@
     return state.oscSequence;
   }
 
-  async function reanchorWebAdapter() {
+  function activateWebAdapter(binding) {
     const current = session();
     if (current.state !== "ACTIVE" || current.client_id !== clientId) return phase(`WebAdapter 输入已拦截：${permissionReason()}`, true);
-    const target = state.osc?.command?.target_tcp;
-    if (!target?.position_m || !target?.orientation_xyzw) return phase("OSC 尚未提供当前 TCP 位姿", true);
-    state.oscAnchor = { position_m: [...target.position_m], orientation_xyzw: [...target.orientation_xyzw] };
     state.webAdapterActive = true;
+    state.webBinding = binding;
     state.webAdapterSessionId = current.id;
     state.webAdapterEpoch = state.osc?.authority?.control_epoch;
-    resetInput(false);
-    state.lastPoseTick = performance.now();
-    updateInputView(); render();
+    resetInput();
+    render();
   }
 
   function velocity() {
@@ -892,16 +889,6 @@
     return result.map((item) => Math.max(-1, Math.min(1, finite(item))));
   }
 
-  function quatMultiply(a, b) {
-    const [x1, y1, z1, w1] = a; const [x2, y2, z2, w2] = b;
-    return [w1*x2+x1*w2+y1*z2-z1*y2, w1*y2-x1*z2+y1*w2+z1*x2, w1*z2+x1*y2-y1*x2+z1*w2, w1*w2-x1*x2-y1*y2-z1*z2];
-  }
-
-  function quatFromEuler(roll, pitch, yaw) {
-    const cr=Math.cos(roll/2), sr=Math.sin(roll/2), cp=Math.cos(pitch/2), sp=Math.sin(pitch/2), cy=Math.cos(yaw/2), sy=Math.sin(yaw/2);
-    return [sr*cp*cy-cr*sp*sy, cr*sp*cy+sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy];
-  }
-
   function eulerFromQuat([x, y, z, w]) {
     const roll=Math.atan2(2*(w*x+y*z),1-2*(x*x+y*y));
     const pitch=Math.asin(Math.max(-1,Math.min(1,2*(w*y-z*x))));
@@ -909,18 +896,7 @@
     return [roll,pitch,yaw];
   }
 
-  function integrateRelativePose(dt) {
-    if (!state.webAdapterActive) return;
-    const axes = velocity(); const scale = Number($("scale")?.value || 1);
-    const p = state.relativePose.position_m;
-    for (let i=0; i<3; i+=1) p[i] += axes[i] * 0.30 * scale * dt;
-    const increment = quatFromEuler(axes[3]*2.25*scale*dt, axes[4]*2.25*scale*dt, axes[5]*2.25*scale*dt);
-    state.relativePose.orientation_xyzw = quatMultiply(state.relativePose.orientation_xyzw, increment);
-    const norm=Math.hypot(...state.relativePose.orientation_xyzw);
-    state.relativePose.orientation_xyzw = state.relativePose.orientation_xyzw.map((value)=>value/norm);
-  }
-
-  function resetInput(sendZero = false) {
+  function resetInput() {
     for (const entry of state.sticks.values()) {
       entry.pointerId = null;
       entry.knob.style.transform = "translate(-50%, -50%)";
@@ -928,20 +904,18 @@
     state.xy = [0, 0];
     state.right = [0, 0];
     state.keys.clear();
-    state.relativePose = { position_m: [0, 0, 0], orientation_xyzw: [0, 0, 0, 1] };
     updateInputView();
-    if (sendZero) requestIntent(true);
   }
 
   function updateInputView() {
     const names = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"];
-    const intentLabel = document.querySelector(".intent-readout > span");
-    if (intentLabel) intentLabel.textContent = "当前绝对 TCP 目标";
     const output = $("input-readout");
-    const anchor = state.oscAnchor || state.osc?.command?.target_tcp;
-    const position = anchor?.position_m?.map((value, index) => value + state.relativePose.position_m[index]) || [0, 0, 0];
-    const orientation = anchor?.orientation_xyzw ? quatMultiply(anchor.orientation_xyzw, state.relativePose.orientation_xyzw) : state.relativePose.orientation_xyzw;
-    const values = [...position, ...eulerFromQuat(orientation)];
+    const pose = state.osc?.command?.target_tcp;
+    if (!pose?.position_m || !pose?.orientation_xyzw) {
+      if (output) output.textContent = "--";
+      return;
+    }
+    const values = [...pose.position_m, ...eulerFromQuat(pose.orientation_xyzw)];
     if (output) output.textContent = values.map((value, index) => `${names[index]} ${value.toFixed(3)}`).join(" · ");
   }
 
@@ -968,70 +942,37 @@
     return broker.hardware_mode || "IDLE";
   }
 
-  async function sendIntent() {
-    const current = session();
-    if (current.state !== "ACTIVE" || current.client_id !== clientId) return;
-    if (!state.webAdapterActive) return;
-    const generation = state.requestGeneration;
-    const anchor = state.oscAnchor || state.osc?.command?.target_tcp;
-    if (!anchor?.position_m || !anchor?.orientation_xyzw) return;
-    const sequence = nextOscSequence();
-    const targetPose = {
-      position_m: anchor.position_m.map((value, index) => value + state.relativePose.position_m[index]),
-      orientation_xyzw: quatMultiply(anchor.orientation_xyzw, state.relativePose.orientation_xyzw),
-    };
-    const result = await api("/api/osc/command", "POST", {
-      session_id: current.id,
-      client_id: clientId,
-      sequence,
-      type: "track_tcp",
-      acknowledgement_only: true,
-      payload: { target_pose: targetPose },
-    }, 3000);
-    if (generation !== state.requestGeneration || current.id !== session().id) return;
-    if (result?.state) {
-      updateOscState(result.state);
-      render();
-      if (generation !== state.requestGeneration) return;
-    }
-    if (!result?.ok) {
-      const acceptedSequence = Number(result?.result?.accepted_sequence);
-      if (Number.isFinite(acceptedSequence)) state.oscSequence = Math.max(state.oscSequence, acceptedSequence);
-      const safeTarget = result?.result?.safe_target_pose;
-      if (result?.result?.recoverable && safeTarget?.position_m && safeTarget?.orientation_xyzw) {
-        // A one-shot workspace rejection must not trap the browser in an
-        // invalid accumulated relative pose. Re-anchor to OSC's last safe
-        // absolute target while keeping the active session and lease intact.
-        state.oscAnchor = {
-          position_m: [...safeTarget.position_m],
-          orientation_xyzw: [...safeTarget.orientation_xyzw],
-        };
-        resetInput(false);
-      }
-      const reason = result?.result?.reason || result?.state?.diagnostics?.trajectory_brake_reason || "OSC 未接受该目标";
-      throw new Error(`OSC 拒绝：${reason}`);
-    }
-    if (result?.result?.accepted_sequence != null && state.osc?.command) {
-      state.oscSequence = Math.max(state.oscSequence, Number(result.result.accepted_sequence));
-      state.osc.command.sequence = result.result.accepted_sequence;
-    }
-  }
-
   function requestIntent() {
-    if (state.intentBusy) {
-      state.intentPending = true;
-      return;
-    }
-    state.intentBusy = true;
+    const current = session();
+    if (!state.webAdapterActive || current.state !== "ACTIVE" || current.client_id !== clientId) return;
+    const axes = velocity();
+    const moving = axes.some(value => Math.abs(value) > 1e-6);
+    if (!moving && !state.intentMoving) return;
+
+    // Release bypasses the normal in-flight request. The sequence prevents a
+    // delayed nonzero request from reviving a released gesture.
+    if (moving && state.intentBusy) return;
+    const sequence = Math.max(state.intentSequence + 1, Date.now() * 1000);
+    state.intentSequence = sequence;
+    if (moving && !state.intentMoving) state.intentGesture = sequence;
+    state.intentMoving = moving;
+    if (moving) state.intentBusy = true;
     const generation = state.requestGeneration;
-    sendIntent().catch((error) => {
-      if (generation === state.requestGeneration && state.webAdapterActive) phase(`意图发送失败：${error.message}`, true);
-    }).finally(() => {
-      state.intentBusy = false;
-      if (state.intentPending) {
-        state.intentPending = false;
+    const gesture = state.intentGesture;
+    void api("/api/adapters/web/intent", "POST", {
+      session_id: current.id, client_id: clientId, binding: state.webBinding, sequence, gesture, axes,
+      scale: Number($("scale")?.value || 1),
+    }, 150).then(result => {
+      if (!result?.ok) throw new Error(result?.reason || "OSC 未接受摇杆意图");
+    }).catch(error => {
+      if (generation !== state.requestGeneration || gesture !== state.intentGesture) return;
+      if (moving && state.intentMoving) {
+        resetInput();
         requestIntent();
       }
+      phase(`摇杆输入已停止：${error.message}`, true);
+    }).finally(() => {
+      if (moving) state.intentBusy = false;
     });
   }
 
@@ -1053,7 +994,7 @@
       requestIntent();
     };
     element.addEventListener("pointerdown", (event) => {
-      if (entry.pointerId != null) return;
+      if (!state.webAdapterActive || entry.pointerId != null) return;
       event.preventDefault();
       entry.pointerId = event.pointerId;
       element.setPointerCapture?.(event.pointerId);
@@ -1311,10 +1252,9 @@
     $("stop").textContent = "断开网页摇杆";
     if ($("reanchor")) $("reanchor").textContent = "重新对齐摇杆";
     const picoLine = $("pico-connection");
-    document.querySelector(".intent-readout span")?.replaceChildren("当前摇杆输入");
-    if (picoLine) picoLine.textContent = "网页摇杆的动作会自动换算为机械臂末端的目标位置。";
-    if (picoLine) picoLine.textContent = "WebAdapter 在浏览器内将摇杆增量转换为基座系绝对 TCP 目标，并只调用 OSC track_tcp。";
-    if (picoLine) picoLine.textContent = "网页摇杆的动作会自动换算为机械臂末端的目标位置。";
+    document.querySelector(".intent-readout span")?.replaceChildren("OSC 当前目标 TCP");
+    if (picoLine) picoLine.textContent = "服务端按固定周期将摇杆输入转换为目标 TCP。";
+    updateInputView();
     $("hold").disabled = !transport.connected;
     $("freedrive").disabled = !transport.connected;
     // Reset is served by the independent localhost watchdog and sends no
@@ -1405,8 +1345,8 @@
       // fresh authoritative response to the user's explicit connect action,
       // so it must replace any snapshot from the previous process instance.
       updateOscState(osc, true);
-      if (osc?.session?.state === "ACTIVE") {
-        await reanchorWebAdapter();
+      if (osc?.session?.state === "ACTIVE" && result.web_binding) {
+        activateWebAdapter(result.web_binding);
         phase("WebAdapter 已接入 OSC", false);
       } else {
         phase("WebAdapter 未接入 OSC", true);
@@ -1424,10 +1364,12 @@
   }
 
   async function disconnectWebAdapter() {
+    const current = session();
+    const binding = state.webBinding;
     resetWebAdapter();
     const generation = state.requestGeneration;
     try {
-      const result = await api("/api/osc/session/stop", "POST", { reason: "WebAdapter disconnected" });
+      const result = await api("/api/osc/session/stop", "POST", { reason: "WebAdapter disconnected", session_id: current.id, client_id: clientId, binding });
       if (generation !== state.requestGeneration) return;
       updateOscState(result.state); render();
     } catch (error) {
@@ -1564,14 +1506,15 @@
     if (!state.webAdapterActive) return;
     const current = session();
     if (current.state === "ACTIVE" && current.client_id === clientId && current.id) {
-      const payload = JSON.stringify({ reason });
+      const stop = { reason, session_id: current.id, client_id: clientId, binding: state.webBinding };
+      const payload = JSON.stringify(stop);
       const body = new Blob([payload], { type: "application/json" });
       // Page lifecycle handlers cannot rely on pending promises completing.
       // sendBeacon keeps the OSC HOLD request alive while the document is
       // being hidden or discarded, so a hidden tab never leaves a live arm
       // session that its throttled timers can no longer maintain.
       if (!navigator.sendBeacon("/api/osc/session/stop", body)) {
-        void api("/api/osc/session/stop", "POST", { reason }, 1500).catch(() => {});
+        void api("/api/osc/session/stop", "POST", stop, 1500).catch(() => {});
       }
     }
     resetWebAdapter();
@@ -1720,11 +1663,12 @@
     if (state.webAdapterActive) requestIntent();
   });
   $("scale")?.addEventListener("input", () => { $("scale-value").textContent = `${Math.round(Number($("scale").value) * 100)}%`; });
-  window.addEventListener("keydown", (event) => { if (!keys.has(event.code) || event.repeat || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return; event.preventDefault(); state.keys.add(event.code); updateInputView(); });
-  window.addEventListener("keyup", (event) => { if (!keys.has(event.code)) return; event.preventDefault(); state.keys.delete(event.code); updateInputView(); });
+  window.addEventListener("keydown", (event) => { if (!state.webAdapterActive || !keys.has(event.code) || event.repeat || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return; event.preventDefault(); state.keys.add(event.code); requestIntent(); });
+  window.addEventListener("keyup", (event) => { if (!keys.has(event.code)) return; event.preventDefault(); state.keys.delete(event.code); requestIntent(); });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopWebAdapterForPageExit("WebAdapter page hidden");
   });
+  window.addEventListener("blur", () => stopWebAdapterForPageExit("WebAdapter window lost focus"));
   window.addEventListener("pagehide", () => stopWebAdapterForPageExit("WebAdapter page unload"));
   $("start").onclick = connectWebAdapter;
   $("stop").onclick = disconnectWebAdapter;
@@ -1835,16 +1779,5 @@
   setInterval(() => { void refreshDatasetState(); }, 500);
   setInterval(() => { void pollSharedCameraFrames(); }, 200);
   setInterval(heartbeat, 1000);
-  setInterval(() => {
-    const now = performance.now();
-    const dt = Math.min(0.05, Math.max(0, (now - state.lastPoseTick) / 1000));
-    state.lastPoseTick = now;
-    if (!state.webAdapterActive) return;
-    // Reanchoring is local-only. A zeroed input must leave OSC in HOLD_READY;
-    // only a non-zero adapter input starts or updates absolute TCP tracking.
-    if (!velocity().some((value) => Math.abs(value) > 1e-6)) return;
-    integrateRelativePose(dt);
-    updateInputView();
-    requestIntent();
-  }, 20);
+  setInterval(requestIntent, 40);
 })();

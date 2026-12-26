@@ -1595,6 +1595,50 @@ class _OperationalSpaceServo:
         }
         return result
 
+    def web_anchor(self, session_id: str, client_id: str) -> dict | None:
+        """Read the TCP at the current hold position before a new gesture."""
+        with self.lock:
+            session = self.session or {}
+            if (not self._session_active() or session.get("session_id") != session_id
+                    or session.get("client_id") != client_id):
+                raise PermissionError("web OSC session changed")
+            if self.trajectory_state != "HOLD_READY":
+                return None
+            if session["execution_mode"] == "shadow":
+                joints = list(self.shadow_plant.q if self.impedance_output and self.shadow_plant
+                              else self.shadow_joints)
+            else:
+                sample = self._feedback_snapshot() or {}
+                if sample.get("age_s", math.inf) > float(self.limits.get("feedback_soft_stale_s", 0.06)):
+                    return None
+                joints = list(sample["joints"])
+        return self._current_tcp_pose(joints)
+
+    def request_web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:
+        """Hold only the session that issued the web intent."""
+        with self.lock:
+            session = self.session or {}
+            if (not self._session_active() or session.get("session_id") != session_id
+                    or session.get("client_id") != client_id):
+                return {"ok": False, "reason": "web OSC session changed"}
+            if self.trajectory_state == "FAULT":
+                return {"ok": False, "reason": "OSC session faulted"}
+            with self._target_mailbox_lock:
+                # Fence even a target already taken by the servo thread.
+                session["sequence"] = max(int(session.get("sequence", 0)),
+                                          int(self._fast_input_state.get("sequence", 0)))
+                self._target_mailbox = None
+                self._target_mailbox_last = {"status": "revoked", "reason": reason}
+                self._fast_input_state["trajectory_state"] = "BRAKING"
+            if self.trajectory_state == "HOLD_READY":
+                result = {"ok": True, "reason": reason}
+            elif session["execution_mode"] == "shadow":
+                result = self.request_shadow_hold(reason)
+            else:
+                result = self.request_hardware_hold(reason)
+            self._publish_fast_input_state_locked()
+            return result
+
     def request_shadow_hold(self, reason: str = "OSC shadow HOLD requested") -> dict[str, Any]:
         """Brake a shadow session to HOLD_READY without touching hardware.
 
@@ -2455,10 +2499,12 @@ class _OperationalSpaceServo:
                                     continue
                                 if result.get("status") != "sent":
                                     raise RuntimeError(f"final CPV braking batch was not sent: {result}")
-                        self.trajectory_state, self.trajectory_brake_reason, self.feedback_sync_pending = "HOLD_READY", None, True
-                        self.needs_resync = True
                         if not shadow:
                             self.hardware.latch_osc_hold("osc braking settled")
+                        with self.lock:
+                            self.trajectory_state, self.trajectory_brake_reason, self.feedback_sync_pending = "HOLD_READY", None, True
+                            self.needs_resync = True
+                            self._publish_fast_input_state_locked()
                     actuator_response = None
                     if not shadow:
                         tolerance = float(self.config.get("diagnostics", {}).get("response_joint_tolerance_rad", 0.02))
@@ -2601,6 +2647,12 @@ class OscRuntime:
     def submit_absolute_target(self, body: dict[str, Any], *, mode: str) -> dict[str, Any]: return self._servo.submit_absolute_target(body, mode=mode)
     def publish_target_nonblocking(self, session_id: str, client_id: str, sequence: int, target_pose: dict[str, Any]) -> dict[str, Any]:
         return self._servo.publish_target_nonblocking(session_id, client_id, sequence, target_pose)
+    def web_anchor(self, session_id: str, client_id: str) -> dict | None:
+        return self._servo.web_anchor(session_id, client_id)
+
+    def request_web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:
+        return self._servo.request_web_hold(session_id, client_id, reason)
+
     def request_shadow_hold(self, reason: str) -> dict[str, Any]: return self._servo.request_shadow_hold(reason)
     def request_hardware_hold(self, reason: str) -> dict[str, Any]: return self._servo.request_hardware_hold(reason)
     def freeze_for_authority_change(self, epoch: int, reason: str) -> None: self._servo.freeze_for_authority_change(epoch, reason)

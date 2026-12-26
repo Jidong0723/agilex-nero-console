@@ -1372,18 +1372,43 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
             if self.path == "/api/actions":
                 return self._json_accepted(self.broker.submit_action_job(body))
             if self.path == "/api/osc/session/start":
-                return self._json_ok(self.broker.osc_start(
-                    str(body.get("client_id", "anonymous")),
-                    str(body.get("execution_mode", "shadow")),
-                    str(body.get("input_source", "external")),
-                ))
+                web = self.runtime.require_adapters().web
+                source = str(body.get("input_source", "external"))
+                with web.lock:
+                    result = self.broker.osc_start(
+                        str(body.get("client_id", "anonymous")),
+                        str(body.get("execution_mode", "shadow")), source,
+                    )
+                    if source == "web":
+                        result["web_binding"] = web.bind(result["session"], result["state"].get("output_mode", "cpv"))
+                    else:
+                        web.detach()
+                return self._json_ok(result)
+            if self.path == "/api/adapters/web/intent":
+                return self._json_ok(self.runtime.require_adapters().web.intent(body))
             if self.path == "/api/osc/output-mode":
                 return self._json_ok(self.broker.osc_output_mode(
                     str(body.get("mode", "")), str(body.get("client_id", ""))))
             if self.path == "/api/osc/command":
+                if body.get("type") in {"hold", "freedrive", "gripper"}:
+                    web = self.runtime.require_adapters().web
+                    result = web.command(body, self.broker.osc_command)
+                    if result is not None:
+                        return self._json_ok(result)
                 return self._json_ok(self.broker.osc_command(body))
             if self.path == "/api/osc/session/stop":
-                return self._json_ok(self.broker.osc_stop(str(body.get("reason", "OSC session stopped"))))
+                web = self.runtime.require_adapters().web
+                with web.lock:
+                    if body.get("session_id"):
+                        session = self.broker.osc_fast_state()["session"]
+                        if (web.owner != (body["session_id"], body.get("client_id"))
+                                or body.get("binding") != web.binding
+                                or session.get("id") != body["session_id"]
+                                or session.get("client_id") != body.get("client_id")):
+                            return self._json_ok({"ok": True, "superseded": True})
+                    web.detach()
+                    result = self.broker.osc_stop(str(body.get("reason", "OSC session stopped")))
+                return self._json_ok(result)
             if self.path == "/api/osc/session/heartbeat":
                 return self._json_ok(self.broker.osc_heartbeat(
                     str(body.get("client_id", "anonymous")),

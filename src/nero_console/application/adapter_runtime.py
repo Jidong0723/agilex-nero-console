@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
+from nero_console.application.web_input_adapter import WebInputAdapter
 from supervisor.camera_resource import SharedCameraResource
 from supervisor.tcp_vla_dataset_recorder import TcpVlaDatasetRecorder
 from motion.osc import KinematicsClient
@@ -109,6 +110,17 @@ class OscClient:
         # Compatibility fallback for isolated adapter fakes and older callers.
         return self._command(session_id, client_id, sequence, "track_tcp", {"target_pose": target_pose}, acknowledgement_only=True)
 
+    def track_web_tcp(self, session_id: str, client_id: str, sequence: int, target_pose: dict,
+                      context: dict) -> dict[str, Any]:
+        return self._broker.osc_track_tcp_nonblocking(
+            session_id, client_id, sequence, target_pose, web_context=context)
+
+    def web_anchor(self, session_id: str, client_id: str) -> dict | None:
+        return self._broker.osc_web_anchor(session_id, client_id)
+
+    def web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:
+        return self._broker.osc_web_hold(session_id, client_id, reason)
+
     def hold(self, session_id: str, client_id: str, sequence: int, reason: str) -> dict[str, Any]:
         return self._command(session_id, client_id, sequence, "hold", {"reason": reason})
 
@@ -158,8 +170,16 @@ class AdapterRuntime:
             gripper_open_width_m=float(dataset_config.get("gripper_open_width_m", 0.095)),
         )
 
+        self.web_trace_logger = AsyncJsonlTraceLogger(
+            project_root / "runtime" / "logs" / "web" / f"web-adapter-{time.strftime('%Y%m%dT%H%M%S')}.jsonl",
+            {"component": "web_adapter", "schema": "web-osc-trace.v1"},
+        )
+        self.web = WebInputAdapter(OscClient(broker, "web"), self.web_trace_logger)
+
     def close(self) -> None:
         with self._lock:
+            self.web.close()
+            self.web_trace_logger.close()
             self.pi05.close()
             self.dataset.close()
             self.dataset_fk.close()
