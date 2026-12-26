@@ -1090,7 +1090,7 @@ class _OperationalSpaceServo:
             "frame_position_cost": (2.0, 10.0, solver.get("frame_position_cost", 8.0)),
             "frame_orientation_cost": (0.5, 5.0, solver.get("frame_orientation_cost", 1.0)),
             "joint_center_cost": (0.0, 3e-3, solver.get("joint_center_cost", 3e-4)),
-            "joint_center_deadband": (0.6, 0.8, solver.get("joint_center_deadband", 0.7)),
+            "joint_center_deadband": (0.6, 0.95, solver.get("joint_center_deadband", 0.7)),
             "feedback_limit_tolerance_rad": (0.02, 0.05, solver.get("feedback_limit_tolerance_rad", 0.03)),
             "feedback_soft_stale_s": (0.04, 0.08, limits.get("feedback_soft_stale_s", 0.06)),
             "feedback_hard_stale_s": (0.1, 0.25, limits.get("feedback_hard_stale_s", 0.15)),

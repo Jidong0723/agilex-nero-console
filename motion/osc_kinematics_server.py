@@ -202,7 +202,7 @@ class Solver:
         # motion merely because the session posture is not centered.
         center_deadband = float(request.get("joint_center_deadband", 0.70))
         center_cost = float(request.get("joint_center_cost", 0.0))
-        if not 0.6 <= center_deadband <= 0.8 or not math.isfinite(center_cost) or not 0.0 <= center_cost <= 3e-3:
+        if not 0.6 <= center_deadband <= 0.95 or not math.isfinite(center_cost) or not 0.0 <= center_cost <= 3e-3:
             raise ValueError("joint-center parameters are invalid")
         midpoint = 0.5 * (solver_lower + solver_upper)
         half_range = np.maximum(1e-6, 0.5 * (solver_upper - solver_lower))

@@ -59,6 +59,7 @@ class NeroRobot:
         }
         self._gripper_requires_enable_clear = False
         self._cpv_stream_started = False
+        self._cpv_velocity_active = False
         self._cpv_auto_mode_before_stream: bool | None = None
         self._arm_status_lock = threading.Lock()
         self._arm_status_revision = 0
@@ -1149,6 +1150,10 @@ class NeroRobot:
 
     def _stop_cpv_stream(self, timeout: float = 0.8) -> None:
         """Quiesce CPV position mode by holding the latest measured joints."""
+        if self._cpv_velocity_active:
+            self.send_diagnostic_cpv_velocity([0.0] * 7)
+            if not self._wait_joint_velocity_settled(timeout=timeout):
+                raise RuntimeError("CPV zero velocity did not settle")
         state = self.read_state(include_motor_states=True)
         joints = [float(value) for value in state.joint_angles_rad]
         if len(joints) != 7 or not all(math.isfinite(value) for value in joints):
@@ -1169,6 +1174,20 @@ class NeroRobot:
                 setter(previous_auto_mode)
             self._cpv_auto_mode_before_stream = None
             self._cpv_stream_started = False
+            self._cpv_velocity_active = False
+
+    def send_diagnostic_cpv_velocity(self, velocities: list[float]) -> dict[str, Any]:
+        """Send one bounded velocity batch on the existing CAN owner."""
+        if len(velocities) != 7 or not all(math.isfinite(v) and abs(v) <= .35 for v in velocities):
+            raise ValueError("CPV diagnostic requires seven velocities within ±0.35 rad/s")
+        move = getattr(self.robot, "move_cpv_vel", None)
+        if not self._cpv_stream_started or not callable(move):
+            raise RuntimeError("CPV stream or official velocity command unavailable")
+        with self._command_lock:
+            self._cpv_velocity_active = True
+            for index, value in enumerate(velocities, 1):
+                move(joint_index=index, vel=value)
+        return {"ok": True, "joint_velocity_rad_s": list(velocities)}
 
     def prime_cpv_position_from_feedback(self) -> dict[str, Any]:
         """Start CPV with a measured joint-position hold, never a velocity."""

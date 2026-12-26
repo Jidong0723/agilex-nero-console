@@ -442,6 +442,7 @@ class HardwareTxOwner:
 
     def _dispatch_envelope(self, envelope: dict[str, Any]) -> None:
         try:
+            dispatch_started_perf_ns = time.perf_counter_ns()
             dispatch_started_ns = time.monotonic_ns()
             with self._active_lock:
                 self._active = {"method": envelope["method"], "priority": envelope["priority"],
@@ -453,6 +454,7 @@ class HardwareTxOwner:
                 result = dict(result); queued_ns = int(envelope.get("queued_monotonic_ns") or dispatch_started_ns)
                 result.setdefault("transport_queued_monotonic_ns", queued_ns)
                 result.setdefault("transport_dispatch_started_monotonic_ns", dispatch_started_ns)
+                result.setdefault("dispatch_started_perf_ns", dispatch_started_perf_ns)
                 result.setdefault("transport_dispatch_finished_monotonic_ns", dispatch_finished_ns)
                 result.setdefault("queue_delay_ms", max(0.0, (dispatch_started_ns - queued_ns) / 1e6))
                 result.setdefault("transport_duration_ms", max(0.0, (dispatch_finished_ns - dispatch_started_ns) / 1e6))

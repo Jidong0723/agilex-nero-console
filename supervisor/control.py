@@ -814,6 +814,10 @@ class OperationalSpaceController:
         value = self.robot.continuous_stream_active
         return bool(value() if callable(value) else value)
 
+    def cpv_replay_diagnostic(self, token: str) -> dict[str, Any]:
+        from supervisor.cpv_replay import start_replay
+        return start_replay(self, token)
+
     def grant_osc_tracking(self, session_id: str, epoch: int) -> bool:
         state = self.supervisor.snapshot()
         if state.writer is not ArmWriter.SERVO or state.epoch != int(epoch):
@@ -1305,6 +1309,8 @@ class OperationalSpaceController:
         execution_mode: str = "shadow",
         input_source: str = "external",
     ) -> dict[str, Any]:
+        if getattr(self, "_cpv_replay_running", False):
+            raise RuntimeError("A CPV diagnostic replay is active")
         result = self._osc.start_session(
             execution_mode=execution_mode,
             client_id=client_id,

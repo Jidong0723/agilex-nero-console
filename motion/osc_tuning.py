@@ -17,7 +17,7 @@ FIELDS = {
     "frame_lm_damping": ("solver", "LM 阻尼", .1, 5., 1., 1, ""),
     "posture_cost": ("solver", "姿势保持权重", .0001, .01, .0001, 1, ""),
     "joint_center_cost": ("solver", "关节居中权重", 0., .003, .0003, 1, ""),
-    "joint_center_deadband": ("solver", "关节居中死区", .6, .8, .8, 1, ""),
+    "joint_center_deadband": ("solver", "关节居中死区", .6, .95, .8, 1, ""),
     "arrival_position_tolerance_m": ("osc", "到位位置容差", .0001, .005, .0005, 1000, "mm"),
     "arrival_orientation_tolerance_rad": ("osc", "到位姿态容差", math.radians(.05), math.radians(2), math.radians(.25), 180 / math.pi, "°"),
     "arrival_joint_velocity_tolerance_rad_s": ("osc", "到位关节速度容差", .001, .02, .005, 1, "rad/s"),

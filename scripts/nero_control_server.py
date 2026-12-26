@@ -1371,6 +1371,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/actions":
                 return self._json_accepted(self.broker.submit_action_job(body))
+            if self.path == "/api/diagnostics/cpv-replay" and self.client_address[0] == "127.0.0.1":
+                return self._json_ok(self.broker.cpv_replay_diagnostic(str(body.get("token", ""))))
             if self.path == "/api/osc/session/start":
                 web = self.runtime.require_adapters().web
                 source = str(body.get("input_source", "external"))
