@@ -233,35 +233,47 @@
     return state.osc?.session || { state: "IDLE", id: null, client_id: null, mode: null, execution_mode: null, input_source: null };
   }
 
-  let cpvDraftInitialized = false;
   let cpvBusy = false;
+  const cpvFields = [
+    { key: "cv_rad_s", id: "speed", min: 0.001, fallback: [3.141, 3.926] },
+    { key: "acc_dcc_rad_s2", id: "acceleration", min: 0.01, fallback: [10, 10] },
+  ];
+  const cpvGroups = [
+    { label: "J1–J3", suffix: "", start: 0, end: 3 },
+    { label: "J4–J7", suffix: "-group2", start: 3, end: 7 },
+  ];
+  const groupValue = (value, index) => Array.isArray(value) ? value[index] : value;
+
   function renderCpvProfile() {
     const transport = state.osc?.transport || {};
     const values = transport.cpv_parameters?.status === "available" ? transport.cpv_parameters.values || {} : {};
     const defaults = transport.cpv_profile_defaults || {};
-    const summary = (row) => {
-      if (!Array.isArray(row) || row.length !== 7 || !row.every(v => typeof v === "number" && Number.isFinite(v))) return "--";
+    const display = value => Number.isFinite(value) ? value.toFixed(3) : "--";
+    const summarize = row => {
+      if (!row?.length || !row.every(Number.isFinite)) return "--";
       const lo = Math.min(...row), hi = Math.max(...row);
-      return lo === hi ? lo.toFixed(3) : `${lo.toFixed(3)}–${hi.toFixed(3)}`;
+      return lo === hi ? display(lo) : `${display(lo)}–${display(hi)}`;
     };
-    const saved = value => typeof value === "number" && Number.isFinite(value) ? value.toFixed(3) : "--";
-    $("cpv-running-speed").textContent = summary(values.cv);
-    $("cpv-running-acceleration").textContent = `ACC ${summary(values.acc)} / DCC ${summary(values.dcc)}`;
-    $("cpv-startup-speed").textContent = saved(defaults.cv_rad_s);
-    $("cpv-startup-acceleration").textContent = `ACC ${saved(defaults.acc_rad_s2)} / DCC ${saved(defaults.dcc_rad_s2)}`;
-    const limits = transport.cpv_maintenance_limits;
-    if (limits) {
-      $("cpv-speed-input").max = limits.cv_rad_s;
-      $("cpv-acceleration-input").max = limits.acc_dcc_rad_s2;
-      $("cpv-speed-range").textContent = `0 < CV ≤ ${limits.cv_rad_s}`;
-      $("cpv-acceleration-range").textContent = `0 < ACC/DCC ≤ ${limits.acc_dcc_rad_s2}`;
-    }
-    if (!cpvDraftInitialized && Number.isFinite(defaults.cv_rad_s) && Number.isFinite(defaults.acc_rad_s2)) {
-      // Initialise only once; periodic status updates must not replace edits.
-      if (!$("cpv-speed-input").value) $("cpv-speed-input").value = defaults.cv_rad_s.toFixed(3);
-      if (!$("cpv-acceleration-input").value) $("cpv-acceleration-input").value = defaults.acc_rad_s2.toFixed(3);
-      cpvDraftInitialized = true;
-    }
+    cpvGroups.forEach(({ suffix, start, end }, index) => {
+      const cv = values.cv?.slice(start, end);
+      const acc = values.acc?.slice(start, end);
+      const dcc = values.dcc?.slice(start, end);
+      $("cpv-running-speed" + suffix).textContent = summarize(cv);
+      $("cpv-running-acceleration" + suffix).textContent = `ACC ${summarize(acc)} / DCC ${summarize(dcc)}`;
+      $("cpv-startup-speed" + suffix).textContent = display(groupValue(defaults.cv_rad_s, index));
+      $("cpv-startup-acceleration" + suffix).textContent =
+        `ACC ${display(groupValue(defaults.acc_rad_s2, index))} / DCC ${display(groupValue(defaults.dcc_rad_s2, index))}`;
+      cpvFields.forEach(({ key, id, min, fallback }) => {
+        const input = $(`cpv-${id}-input${suffix}`);
+        const upper = groupValue(transport.cpv_maintenance_limits?.[key], index) ?? fallback[index];
+        const running = id === "speed" ? cv : [...(acc || []), ...(dcc || [])];
+        const saved = groupValue(id === "speed" ? defaults.cv_rad_s : defaults.acc_rad_s2, index);
+        const initial = running?.length && running.every(v => v === running[0]) ? running[0] : saved;
+        input.max = upper;
+        $(`cpv-${id}-range${suffix}`).textContent = `${min}–${upper}`;
+        if (!input.value && Number.isFinite(initial) && initial >= min && initial <= upper) input.value = initial;
+      });
+    });
   }
 
   async function applyCpvProfile(readOnly = false) {
@@ -276,12 +288,16 @@
         result = await api("/api/osc/cpv-parameters/read-only", "GET", null, 45000);
       } else {
         const values = {};
-        for (const [key, id, fallback] of [["cv_rad_s", "cpv-speed-input", 2], ["acc_dcc_rad_s2", "cpv-acceleration-input", 10]]) {
-          const raw = $(id).value;
-          const value = Number(raw);
-          const upper = Number(state.osc?.transport?.cpv_maintenance_limits?.[key] ?? fallback);
-          if (!raw.trim() || !Number.isFinite(value) || value <= 0 || value > upper) throw new Error(`${key} 必须大于 0 且不超过 ${upper}`);
-          values[key] = value;
+        for (const { key, id, min, fallback } of cpvFields) {
+          values[key] = cpvGroups.map(({ label, suffix }, index) => {
+            const raw = $(`cpv-${id}-input${suffix}`).value;
+            const value = Number(raw);
+            const upper = groupValue(state.osc?.transport?.cpv_maintenance_limits?.[key], index) ?? fallback[index];
+            if (!raw.trim() || !Number.isFinite(value) || value < min || value > upper) {
+              throw new Error(`${label} ${id === "speed" ? "CV" : "ACC/DCC"} 必须在 ${min}–${upper} 内`);
+            }
+            return value;
+          });
         }
         output.textContent = "正在设置整组硬件参数并核验七关节读回…";
         result = await api("/api/osc/cpv-parameters", "POST", { values, save_startup: Boolean($("cpv-save-startup").checked) }, 75000);

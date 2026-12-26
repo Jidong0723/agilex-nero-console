@@ -16,6 +16,7 @@ from .authority import (
     ServoMode, ServoWriteRevoked, TransportRobotProxy,
 )
 from nero_backend.robot import NeroRobot
+from shared.cpv_profile import CV_MAX, joint_values, profile_value
 from shared.schemas import jsonable, now_iso
 from motion.osc import OscRuntime, pose_from_tcp
 from motion.safety import arm_status_has_error
@@ -172,15 +173,14 @@ class OperationalSpaceController:
             Path(config).resolve() if isinstance(config, (str, Path)) else None
         )
         saved_profile = service_config.get("cpv_profile_defaults") or {}
-        self._cpv_profile_defaults: dict[str, float] = {
-            name: float(saved_profile[name])
-            for name in ("cv_rad_s", "acc_rad_s2", "dcc_rad_s2")
-            if isinstance(saved_profile.get(name), (int, float))
-            and math.isfinite(float(saved_profile[name]))
-            and float(saved_profile[name]) > 0.0
-        }
+        self._cpv_profile_defaults: dict[str, float | list[float]] = {}
+        for name in ("cv_rad_s", "acc_rad_s2", "dcc_rad_s2"):
+            if name in saved_profile:
+                self._cpv_profile_defaults[name] = profile_value(
+                    saved_profile[name], step=.001 if name == "cv_rad_s" else .01,
+                    caps=CV_MAX if name == "cv_rad_s" else None)
         self._cpv_profile_defaults_lock = threading.RLock()
-        self._cpv_running_profile: dict[str, float] = {}
+        self._cpv_running_profile: dict[str, float | list[float]] = {}
         self.leases = LeaseManager(float(service_config.get("lease_ttl_s", 30.0)))
         log_dir = Path(service_config.get("log_dir", "logs/control"))
         stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -505,11 +505,11 @@ class OperationalSpaceController:
             raise RuntimeError("CPV parameter operation failed: confirmed fresh-feedback HOLD is required")
         return {"ok": True, "cpv_parameters": self.read_osc_cpv_parameters()}
 
-    def _persist_cpv_profile_defaults(self, **updates: float) -> dict[str, float]:
+    def _persist_cpv_profile_defaults(self, **updates: float | list[float]) -> dict[str, Any]:
         """Persist the operator-approved CPV profile for the next service start."""
         with self._cpv_profile_defaults_lock:
             profile = dict(self._cpv_profile_defaults)
-            profile.update({name: float(value) for name, value in updates.items()})
+            profile.update(updates)
             path = self._runtime_config_path
             if path is None:
                 self._cpv_profile_defaults = profile
@@ -571,10 +571,10 @@ class OperationalSpaceController:
             if len(row) != 7:
                 mismatches.append(f"{name}: incomplete read-back")
                 continue
-            for joint, value in enumerate(row, 1):
+            for joint, (value, expected_value) in enumerate(zip(row, joint_values(target)), 1):
                 if (not isinstance(value, (int, float)) or not math.isfinite(value)
-                        or abs(value - target) > 1e-6):
-                    mismatches.append(f"{name}:J{joint}={value}, expected {target}")
+                        or abs(value - expected_value) > 1e-6):
+                    mismatches.append(f"{name}:J{joint}={value}, expected {expected_value}")
         profile = {**profile, "verification": {
             "stage": stage, "expected": expected, "mismatches": mismatches,
             "ok": not mismatches,
@@ -586,10 +586,14 @@ class OperationalSpaceController:
                                + "; ".join(mismatches))
         return profile
 
-    def _effective_cpv_profile(self) -> dict[str, float]:
+    def _effective_cpv_profile(self) -> dict[str, float | list[float]]:
         speed, acceleration = self._osc.cpv_limits()
         return {"cv_rad_s": speed, "acc_rad_s2": acceleration, "dcc_rad_s2": acceleration,
                 **self._cpv_profile_defaults, **self._cpv_running_profile}
+
+    def _cpv_maintenance_limits(self) -> dict[str, list[float]]:
+        _, acceleration = self._osc.cpv_limits()
+        return {"cv_rad_s": list(CV_MAX), "acc_dcc_rad_s2": [acceleration, acceleration]}
 
     def _restore_cpv_profile_after_mode_entry(self) -> dict[str, Any]:
         """Restore configured CPV limits after firmware CPV mode entry.
@@ -601,7 +605,9 @@ class OperationalSpaceController:
         profile = self._effective_cpv_profile()
         return self._configure_cpv_profile(profile["cv_rad_s"], profile["acc_rad_s2"], profile["dcc_rad_s2"])
 
-    def _configure_cpv_profile(self, cv: float | None, acc: float | None, dcc: float | None) -> dict[str, Any]:
+    def _configure_cpv_profile(self, cv: float | list[float] | None,
+                               acc: float | list[float] | None,
+                               dcc: float | list[float] | None) -> dict[str, Any]:
         requested = {"cv_rad_s": cv, "acc_rad_s2": acc, "dcc_rad_s2": dcc}
         self._log("cpv_profile_write_requested", requested=requested)
         try:
@@ -621,13 +627,9 @@ class OperationalSpaceController:
             raise ValueError("CPV 设置必须包含完整的 CV 和 ACC/DCC 两项参数")
         if not isinstance(save_startup, bool):
             raise ValueError("save_startup 必须是布尔值")
-        speed_limit, acceleration_limit = self._osc.cpv_limits()
-        for key, upper in (("cv_rad_s", speed_limit), ("acc_dcc_rad_s2", acceleration_limit)):
-            value = values[key]
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(value) or not 0 < value <= upper):
-                raise ValueError(f"{key} 必须为正数且不超过 {upper}")
-        speed, acceleration = float(values["cv_rad_s"]), float(values["acc_dcc_rad_s2"])
+        limits = self._cpv_maintenance_limits()
+        speed = profile_value(values["cv_rad_s"], step=.001, caps=limits["cv_rad_s"])
+        acceleration = profile_value(values["acc_dcc_rad_s2"], step=.01, caps=limits["acc_dcc_rad_s2"])
         with self._handoff_lock:
             before = self.osc_readonly_cpv_parameters()["cpv_parameters"]
             if before.get("status") != "available":
@@ -640,7 +642,8 @@ class OperationalSpaceController:
                     row = (after.get("values") or {}).get(name) or []
                     if (after.get("status") != "available" or len(row) != 7
                             or any(isinstance(v, bool) or not isinstance(v, (int, float))
-                                   or not math.isfinite(v) or abs(v - target) > 1e-6 for v in row)):
+                                   or not math.isfinite(v) or abs(v - expected) > 1e-6
+                                   for v, expected in zip(row, joint_values(target)))):
                         raise RuntimeError(f"CPV 设置失败：{name} 七关节读回不匹配")
                 for name in ("pp", "kp", "ki"):
                     if after["values"].get(name) != before["values"].get(name):
@@ -662,10 +665,8 @@ class OperationalSpaceController:
 
     def osc_set_cpv_acceleration(self, acceleration: float) -> dict[str, Any]:
         """Explicit ACC/DCC-only maintenance; no CV, motion or calibration."""
-        acceleration = float(acceleration)
         _, approved_acceleration = self._osc.cpv_limits()
-        if not math.isfinite(acceleration) or not 0.0 < acceleration <= approved_acceleration:
-            raise ValueError("CPV acceleration must be positive and within the configured OSC limit")
+        acceleration = profile_value(acceleration, step=.01, caps=(approved_acceleration,) * 2)
         before = self.osc_readonly_cpv_parameters()["cpv_parameters"]
         if before.get("status") != "available":
             raise RuntimeError("complete CPV parameter read-back required before writing")
@@ -688,10 +689,7 @@ class OperationalSpaceController:
 
     def osc_set_cpv_speed(self, speed: float) -> dict[str, Any]:
         """Explicit CV-only maintenance; preserve existing ACC/DCC and gains."""
-        speed = float(speed)
-        approved_speed, _ = self._osc.cpv_limits()
-        if not math.isfinite(speed) or not 0.0 < speed <= approved_speed:
-            raise ValueError("CPV speed must be positive and within the configured OSC limit")
+        speed = profile_value(speed, step=.001, caps=CV_MAX)
         before = self.osc_readonly_cpv_parameters()["cpv_parameters"]
         if before.get("status") != "available":
             raise RuntimeError("complete CPV parameter read-back required before writing")
@@ -1843,7 +1841,7 @@ class OperationalSpaceController:
                 "last_cpv_mode_entry": None if shadow else self._last_cpv_mode_entry,
                 "cpv_parameters": dict(self._cpv_profile_cache or raw_diagnostics.get("cpv_parameters", {"status": "not_read"})),
                 "cpv_profile_defaults": dict(self._cpv_profile_defaults),
-                "cpv_maintenance_limits": dict(zip(("cv_rad_s", "acc_dcc_rad_s2"), self._osc.cpv_limits())),
+                "cpv_maintenance_limits": self._cpv_maintenance_limits(),
                 "osc_tuning": self._osc.tuning_state(),
                 "hardware_tx_owner": tx_owner,
                 "cpv_mailbox": cpv_mailbox,

@@ -73,8 +73,10 @@
       <h3>硬件 CPV 参数</h3>
       <div class="osc-tuning-scroll" aria-label="硬件 CPV 参数设置">
         <table class="osc-tuning-table"><thead><tr><th>参数</th><th>运行中生效值（最近硬件读回）</th><th>编辑值</th><th>允许范围</th><th>启动配置</th></tr></thead><tbody>
-          <tr><td>CV（rad/s）</td><td id="cpv-running-speed">--</td><td><input id="cpv-speed-input" type="number" min="0.001" max="2" step="0.001" inputmode="decimal" aria-label="CV 编辑值"></td><td id="cpv-speed-range">0 &lt; CV ≤ 2</td><td id="cpv-startup-speed">--</td></tr>
-          <tr><td>ACC/DCC（rad/s²）</td><td id="cpv-running-acceleration">--</td><td><input id="cpv-acceleration-input" type="number" min="0.001" max="10" step="0.001" inputmode="decimal" aria-label="ACC/DCC 编辑值"></td><td id="cpv-acceleration-range">0 &lt; ACC/DCC ≤ 10</td><td id="cpv-startup-acceleration">--</td></tr>
+          <tr><td>J1–J3 CV（rad/s）</td><td id="cpv-running-speed">--</td><td><input id="cpv-speed-input" type="number" min="0.001" max="3.141" step="0.001" inputmode="decimal" aria-label="J1–J3 CV（rad/s） 编辑值"></td><td id="cpv-speed-range">0.001–3.141</td><td id="cpv-startup-speed">--</td></tr>
+          <tr><td>J1–J3 ACC/DCC（rad/s²）</td><td id="cpv-running-acceleration">--</td><td><input id="cpv-acceleration-input" type="number" min="0.01" max="10" step="0.01" inputmode="decimal" aria-label="J1–J3 ACC/DCC（rad/s²） 编辑值"></td><td id="cpv-acceleration-range">0.01–10</td><td id="cpv-startup-acceleration">--</td></tr>
+          <tr><td>J4–J7 CV（rad/s）</td><td id="cpv-running-speed-group2">--</td><td><input id="cpv-speed-input-group2" type="number" min="0.001" max="3.926" step="0.001" inputmode="decimal" aria-label="J4–J7 CV（rad/s） 编辑值"></td><td id="cpv-speed-range-group2">0.001–3.926</td><td id="cpv-startup-speed-group2">--</td></tr>
+          <tr><td>J4–J7 ACC/DCC（rad/s²）</td><td id="cpv-running-acceleration-group2">--</td><td><input id="cpv-acceleration-input-group2" type="number" min="0.01" max="10" step="0.01" inputmode="decimal" aria-label="J4–J7 ACC/DCC（rad/s²） 编辑值"></td><td id="cpv-acceleration-range-group2">0.01–10</td><td id="cpv-startup-acceleration-group2">--</td></tr>
         </tbody></table>
       </div>
       <label class="osc-tuning-save"><input id="cpv-save-startup" type="checkbox">同时保存为启动配置（不勾选时，仅应用当前运行；重置服务后写回启动配置）</label>

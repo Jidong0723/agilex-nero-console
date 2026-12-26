@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from shared.schemas import ExecutedAction, GripperState, RobotState, as_list, jsonable, now_iso, unwrap_msg
+from shared.cpv_profile import CV_MAX, joint_values, profile_value
 from motion.safety import SafetyConfig, SafetyLayer, arm_status_has_error, arm_status_is_no_solution_only
 
 
@@ -1278,7 +1279,9 @@ class NeroRobot:
             finally:
                 auto_set(previous_auto)
 
-    def configure_cpv_profile(self, cv_rad_s: float | None, acc_rad_s2: float | None, dcc_rad_s2: float | None) -> dict[str, Any]:
+    def configure_cpv_profile(self, cv_rad_s: float | list[float] | None,
+                              acc_rad_s2: float | list[float] | None,
+                              dcc_rad_s2: float | list[float] | None) -> dict[str, Any]:
         """Set the official CPV profile and verify every SDK ACK/read-back.
 
         This only changes the vendor controller profile and never dispatches
@@ -1288,10 +1291,11 @@ class NeroRobot:
         """
         # None means do not read/write this parameter. A CV-only request must
         # not reapply a stale ACC/DCC snapshot taken before a mode transition.
-        values = {name: float(value) for name, value in
+        values = {name: profile_value(value, step=.001 if name == "cv" else .01,
+                                      caps=CV_MAX if name == "cv" else None) for name, value in
                   (("acc", acc_rad_s2), ("dcc", dcc_rad_s2), ("cv", cv_rad_s))
                   if value is not None}
-        if not values or not all(math.isfinite(value) and value > 0.0 for value in values.values()):
+        if not values:
             raise ValueError("CPV cv, acc and dcc must be finite positive values")
         if self.robot is None:
             raise RuntimeError("robot is not connected")
@@ -1322,10 +1326,9 @@ class NeroRobot:
                 # requested value and are independent of the CV profile.
                 # This also prevents a firmware-rejected CV from leaving the
                 # requested acceleration envelope only partly configured.
-                for name in values:
-                    for joint_index in range(1, 8):
+                for name, requested in values.items():
+                    for joint_index, value in enumerate(joint_values(requested), 1):
                         before = current[joint_index]
-                        value = values[name]
                         if before.get(name) is not None and abs(float(before[name]) - value) <= 1e-6:
                             acknowledgement: bool | None = None  # already persisted; do not consume Flash life
                         else:
