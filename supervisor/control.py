@@ -1377,8 +1377,11 @@ class OperationalSpaceController:
         if web_context and entered_ns >= web_context["deadline_perf_ns"]:
             result = {"accepted": False, "reason": "web OSC target deadline expired"}
         else:
-            result = self._osc.publish_target_nonblocking(
-                str(session_id), str(client_id), int(sequence), dict(target_pose))
+            target_args = (str(session_id), str(client_id), int(sequence), dict(target_pose))
+            if web_context is not None:
+                result = self._osc.publish_target_nonblocking(*target_args, smooth_translation=True)
+            else:
+                result = self._osc.publish_target_nonblocking(*target_args)
         published_ns = time.perf_counter_ns()
         published_cpu_ns = time.thread_time_ns()
         accepted = bool(result.get("accepted", False))
@@ -1812,6 +1815,10 @@ class OperationalSpaceController:
                 "accepting_targets": self._osc.accepting_targets(),
                 "estimated_tcp_pose": estimated_tcp,
                 "measured_tcp_pose": measured_tcp,
+                "solver_target_tcp": execution_sample.get("solver_target_tcp"),
+                "cpv_translation_smoothing_active": bool(
+                    raw_diagnostics.get("trajectory_state") == "RUNNING"
+                    and execution_sample.get("cpv_translation_smoothing_active")),
                 "feedback_age_s": execution_sample.get("feedback_age_s") if active_session else None,
                 "estimated_feedback_delay_s": execution_sample.get("estimated_feedback_delay_s"),
                 "solver_latency_s": execution_sample.get("solver_latency_s"),

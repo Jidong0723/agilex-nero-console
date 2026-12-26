@@ -978,6 +978,18 @@ class ShadowCpvPlant:
                 "output_count": self.output_count, "config": dict(self.config)}
 
 
+def _smooth_cpv_translation(
+    previous: tuple[list[float], list[float]] | None, target: list[float], dt: float,
+) -> tuple[list[float], list[float]]:
+    """Two cascaded 25 ms low-pass stages, seeded by the first target."""
+    if previous is None:
+        return list(target), list(target)
+    alpha = -math.expm1(-dt / 0.025)
+    first = [value + alpha * (goal - value) for value, goal in zip(previous[0], target)]
+    second = [value + alpha * (goal - value) for value, goal in zip(previous[1], first)]
+    return first, second
+
+
 class _OperationalSpaceServo:
     """Fixed-rate operational-space servo: Pink and safety sync.
 
@@ -1185,7 +1197,8 @@ class _OperationalSpaceServo:
             }
 
     def publish_target_nonblocking(self, session_id: str, client_id: str,
-                                   sequence: int, target_pose: dict[str, Any]) -> dict[str, Any]:
+                                   sequence: int, target_pose: dict[str, Any], *,
+                                   smooth_translation: bool = False) -> dict[str, Any]:
         """Replace the pending model target without entering the OSC state lock.
 
         Admission here is deliberately limited to immutable session identity,
@@ -1223,6 +1236,7 @@ class _OperationalSpaceServo:
             self._target_mailbox = {
                 "session_id": str(session_id), "client_id": str(client_id),
                 "sequence": sequence, "target_pose": reference,
+                "smooth_translation": smooth_translation,
                 "mailbox_revision": revision, "published_monotonic_ns": time.monotonic_ns(),
             }
             # Reserve the sequence at admission so a producer cannot enqueue
@@ -1281,6 +1295,7 @@ class _OperationalSpaceServo:
             "sequence": int(entry["sequence"]), "host_monotonic_ns": now_ns,
             "target_generation": self.target_generation,
             "target_pose": dict(reference), "osc_mode": "track_tcp",
+            "smooth_translation": entry.get("smooth_translation", False),
         }
         with self._target_mailbox_lock:
             self._fast_input_state["trajectory_state"] = self.trajectory_state
@@ -1991,6 +2006,9 @@ class _OperationalSpaceServo:
         # coarse scheduler-facing monotonic clock on this host.
         clock = time.perf_counter
         next_tick, previous_tick = clock(), None
+        smoothing_enabled = self.runtime.get("web_cpv_translation_smoothing") is True
+        translation_filter = None
+        smoothing_reference = None
         while not self.stop_event.is_set():
             delay = next_tick - clock()
             if delay > 0:
@@ -2138,6 +2156,8 @@ class _OperationalSpaceServo:
                         state = self.trajectory_state
                 # HOLD_READY is a frozen state until a fresh absolute OSC target arrives.
                 if state == "HOLD_READY":
+                    translation_filter = None
+                    smoothing_reference = None
                     if self.impedance_output:
                         if hard_stale:
                             self._fault_zero("MIT hold feedback hard stale", shadow)
@@ -2235,11 +2255,25 @@ class _OperationalSpaceServo:
                               if self.impedance_output and reference and reference["action"] == "track" else measured_q)
                 if not self.impedance_output:
                     planning_q = list(self.trajectory["position_rad"])
-                # OSC accepts an absolute TCP setpoint.  Never extrapolate a
-                # jittery, paused, or discontinuous adapter stream beyond
-                # that setpoint; Pink receives exactly what the adapter sent.
+                # Keep the admitted target for telemetry and arrival checks.
+                # Only Pink's translation setpoint is filtered for web CPV.
+                solver_position = target_pose["position_m"]
+                smooth_translation = (smoothing_enabled and state == "RUNNING"
+                                      and not self.impedance_output
+                                      and (command or {}).get("smooth_translation") is True)
+                if smooth_translation:
+                    reference_id = (epoch, self._cpv_reference_id)
+                    if reference_id != smoothing_reference:
+                        translation_filter = None
+                    smoothing_reference = reference_id
+                    translation_filter = _smooth_cpv_translation(
+                        translation_filter, solver_position, actual_dt)
+                    solver_position = translation_filter[1]
+                else:
+                    translation_filter = None
+                    smoothing_reference = None
                 solver_config = {**self.config.get("solver", {}), **tuning}
-                request = {"sequence": int((command or {}).get("sequence", session.get("sequence", 0))), "control_sample_id": sample_id, "target_generation": target_generation, "motion_epoch": epoch, "joint_angles_rad": q, "measured_joint_angles_rad": measured_q, "joint_state_monotonic_ns": now_ns, "target_position_m": target_pose["position_m"], "target_orientation_xyzw": target_pose["orientation_xyzw"], "command_target_position_m": target_pose["position_m"], "command_target_orientation_xyzw": target_pose["orientation_xyzw"], "last_sent_joint_velocity_rad_s": self.last_sent_velocity, "joint_speed_limit_rad_s": data["speed_rad_s"], "joint_acceleration_limit_rad_s2": data["acceleration_rad_s2"], "soft_lower_rad": data["soft_lower_rad"], "soft_upper_rad": data["soft_upper_rad"], "posture_reference_rad": self.posture_reference or q, "posture_cost": float(solver_config.get("posture_cost", 0.001)), "damping_cost": float(solver_config.get("damping_cost", 0.01)), "frame_position_cost": float(solver_config.get("frame_position_cost", 8.0)), "frame_orientation_cost": float(solver_config.get("frame_orientation_cost", 1.0)), "frame_gain": float(solver_config.get("frame_gain", 0.5)), "frame_lm_damping": float(solver_config.get("frame_lm_damping", 1.0)), "joint_center_cost": float(solver_config.get("joint_center_cost", 0.0003)), "joint_center_deadband": float(solver_config.get("joint_center_deadband", 0.70)), "feedback_limit_tolerance_rad": float(solver_config.get("feedback_limit_tolerance_rad", 0.03)), "dt_s": dispatch_dt}
+                request = {"sequence": int((command or {}).get("sequence", session.get("sequence", 0))), "control_sample_id": sample_id, "target_generation": target_generation, "motion_epoch": epoch, "joint_angles_rad": q, "measured_joint_angles_rad": measured_q, "joint_state_monotonic_ns": now_ns, "target_position_m": solver_position, "target_orientation_xyzw": target_pose["orientation_xyzw"], "command_target_position_m": target_pose["position_m"], "command_target_orientation_xyzw": target_pose["orientation_xyzw"], "last_sent_joint_velocity_rad_s": self.last_sent_velocity, "joint_speed_limit_rad_s": data["speed_rad_s"], "joint_acceleration_limit_rad_s2": data["acceleration_rad_s2"], "soft_lower_rad": data["soft_lower_rad"], "soft_upper_rad": data["soft_upper_rad"], "posture_reference_rad": self.posture_reference or q, "posture_cost": float(solver_config.get("posture_cost", 0.001)), "damping_cost": float(solver_config.get("damping_cost", 0.01)), "frame_position_cost": float(solver_config.get("frame_position_cost", 8.0)), "frame_orientation_cost": float(solver_config.get("frame_orientation_cost", 1.0)), "frame_gain": float(solver_config.get("frame_gain", 0.5)), "frame_lm_damping": float(solver_config.get("frame_lm_damping", 1.0)), "joint_center_cost": float(solver_config.get("joint_center_cost", 0.0003)), "joint_center_deadband": float(solver_config.get("joint_center_deadband", 0.70)), "feedback_limit_tolerance_rad": float(solver_config.get("feedback_limit_tolerance_rad", 0.03)), "dt_s": dispatch_dt}
                 request["joint_angles_rad"] = planning_q
                 request["tuning_revision"] = tuning_revision
                 # Planning uses the output reference; arrival/telemetry still
@@ -2291,6 +2325,11 @@ class _OperationalSpaceServo:
                             "estimated_tcp_pose": estimated_tcp,
                             "measured_tcp_pose": measured_tcp,
                             "target_tcp": dict(target_pose),
+                            "solver_target_tcp": {
+                                "position_m": list(solver_position),
+                                "orientation_xyzw": list(target_pose["orientation_xyzw"]),
+                            },
+                            "cpv_translation_smoothing_active": smooth_translation,
                             "position_error_m": float(pink.get("position_error_m", float("inf"))),
                             "orientation_error_rad": float(pink.get("orientation_error_rad", float("inf"))),
                             "feedback_age_s": feedback_age,
@@ -2645,8 +2684,10 @@ class OscRuntime:
     def heartbeat(self, client_id: str, session_id: str) -> dict[str, Any]: return self._servo.heartbeat(client_id, session_id)
     def heartbeat_expired(self) -> bool: return self._servo.heartbeat_expired()
     def submit_absolute_target(self, body: dict[str, Any], *, mode: str) -> dict[str, Any]: return self._servo.submit_absolute_target(body, mode=mode)
-    def publish_target_nonblocking(self, session_id: str, client_id: str, sequence: int, target_pose: dict[str, Any]) -> dict[str, Any]:
-        return self._servo.publish_target_nonblocking(session_id, client_id, sequence, target_pose)
+    def publish_target_nonblocking(self, session_id: str, client_id: str, sequence: int,
+                                   target_pose: dict[str, Any], *, smooth_translation: bool = False) -> dict[str, Any]:
+        return self._servo.publish_target_nonblocking(
+            session_id, client_id, sequence, target_pose, smooth_translation=smooth_translation)
     def web_anchor(self, session_id: str, client_id: str) -> dict | None:
         return self._servo.web_anchor(session_id, client_id)
 

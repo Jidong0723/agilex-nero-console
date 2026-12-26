@@ -186,6 +186,7 @@
   "runtime": {
     "control_hz": 50,
     "max_control_hz": 100,
+    "web_cpv_translation_smoothing": true,
     "mode": "shadow",
     "max_trajectory_points": 200
   },

@@ -103,6 +103,7 @@ def run(path, pink=False):
     poll_stop = threading.Event()
     poll_errors = []
     consumed_sequences = []
+    simulated_solver_samples = []
     read_counts = []
 
     def request(endpoint, body=None):
@@ -117,6 +118,7 @@ def run(path, pink=False):
             try:
                 snapshot = request("osc/state")
                 consumed_sequences.append(snapshot["session"]["sequence"])
+                simulated_solver_samples.append(snapshot.get("execution_sample") or {})
                 read_counts.append(1)
             except Exception as exc:
                 poll_errors.append(str(exc))
@@ -163,6 +165,14 @@ def run(path, pink=False):
         assert len(moving) >= 250, stats
         consumed = len(set(consumed_sequences) & {row["sequence"] for row in moving})
         assert consumed >= 180, consumed
+        filtered = [sample for sample in simulated_solver_samples
+                    if sample.get("cpv_translation_smoothing_active")]
+        assert filtered, "web target never reached the CPV translation filter"
+        for sample in filtered:
+            assert sample["solver_target_tcp"]["orientation_xyzw"] == sample["target_tcp"]["orientation_xyzw"]
+        max_filter_lag = max(sample["target_tcp"]["position_m"][1]
+                             - sample["solver_target_tcp"]["position_m"][1] for sample in filtered)
+        assert max_filter_lag > .0001, max_filter_lag
         y = [row["target_pose"]["position_m"][1] for row in moving]
         assert all(b > a for a, b in zip(y, y[1:]))
         motion_time = (moving[-1]["submit_perf_ns"] - moving[0]["submit_perf_ns"]) / 1e9
@@ -203,6 +213,7 @@ def run(path, pink=False):
         return {**stats, "solver": "Pink" if pink else "fake",
                 "input_posts": sequence, "state_polls": len(read_counts),
                 "distinct_consumed_sequences_observed": consumed,
+                "max_cpv_filter_lag_mm": round(max_filter_lag * 1000, 3),
                 "timeout_hold_ms": round(timeout_ms, 3), "release_and_stale_packets": "pass",
                 "scheduler_stall": "pass", "page_exit_stop": "pass",
                 "y_displacement_mm": round((y[-1] - y[0]) * 1000, 3),

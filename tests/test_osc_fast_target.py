@@ -4,7 +4,7 @@ import unittest
 import threading
 
 from nero_console.application.adapter_runtime import OscClient
-from motion.osc import _OperationalSpaceServo
+from motion.osc import _OperationalSpaceServo, _smooth_cpv_translation
 
 
 class _FastBroker:
@@ -67,7 +67,22 @@ class FastOscTargetTests(unittest.TestCase):
 
         self.assertEqual(pending["sequence"], 2)
         self.assertEqual(pending["mailbox_revision"], 2)
+        self.assertFalse(pending["smooth_translation"])
         self.assertIsNone(servo._take_target_mailbox())
+
+    def test_cpv_translation_smoothing_attenuates_step_and_has_no_old_state_after_reset(self) -> None:
+        state = _smooth_cpv_translation(None, [0.0, 0.0, 0.2], 0.02)
+        step = [0.0, 0.01, 0.2]
+        state = _smooth_cpv_translation(state, step, 0.02)
+        self.assertGreater(state[1][1], 0)
+        self.assertLess(state[1][1], state[0][1])
+        self.assertLess(state[0][1], step[1])
+        self.assertEqual(state[1][2], 0.2)
+        for _ in range(25):
+            state = _smooth_cpv_translation(state, step, 0.02)
+        self.assertAlmostEqual(state[1][1], step[1], places=7)
+        fresh = [0.0, -0.01, 0.2]
+        self.assertEqual(_smooth_cpv_translation(None, fresh, 0.02), (fresh, fresh))
 
 
 if __name__ == "__main__":
