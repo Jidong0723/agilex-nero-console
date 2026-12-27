@@ -1,16 +1,37 @@
 {
   "schema_version": 1,
-  "source": "LX mit_tracking; bare flange assumes no gripper or payload mass",
-  "kp": [3.5, 3.5, 3.5, 3.5, 3.5, 3.5, 3.5],
-  "kd": [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+  "source": "LX MIT tracking with AgileX AGX gripper gravity model",
+  "kp": [
+    3.5,
+    3.5,
+    3.5,
+    3.5,
+    3.5,
+    3.5,
+    3.5
+  ],
+  "kd": [
+    0.3,
+    0.3,
+    0.3,
+    0.3,
+    0.3,
+    0.3,
+    0.3
+  ],
   "enter_timeout_s": 1.0,
   "exit_timeout_s": 1.0,
   "feedback_hard_stale_s": 0.15,
   "preheat_timeout_s": 2.0,
   "gravity_compensation": {
     "enabled": true,
-    "tool_profile": "bare_flange",
-    "gravity_scale": 1.3,
+    "tool_profile": "agx_gripper",
+    "base_gravity_direction": [
+      -1.0,
+      0.0,
+      0.0
+    ],
+    "gravity_scale": 1.0,
     "first_frame_gravity": "fresh",
     "alpha_target_max": 2.0,
     "alpha_ramp_s": 5.0,
@@ -19,7 +40,45 @@
     "hold_last_valid_max_q_error_rad": 0.2,
     "allow_hold_last_valid": true,
     "max_q_feedback_model_error_rad": 0.2,
-    "torque_limit_nm": [16, 16, 16, 16, 16, 16, 16],
-    "torque_slew_nm_s": [100, 100, 100, 100, 100, 100, 100]
+    "torque_limit_nm": [
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16
+    ],
+    "torque_slew_nm_s": [
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100
+    ]
+  },
+  "tool_profiles": {
+    "agx_gripper": {
+      "enabled": true,
+      "validated": true,
+      "source": "AgileX agx_arm_urdf@680fa925cd00db7e2628563d2edc5540963045de nero_with_gripper_description.xacro and nero_with_flange_description.xacro",
+      "notes": "Body and fingers at 50 mm opening, combined in the existing end_effector frame. Existing arm URDF already includes the flange. No grasped payload.",
+      "mass_kg": 0.5,
+      "com_xyz_m": [
+        0.041810004,
+        0.000165265,
+        -7.2614e-05
+      ],
+      "inertia_kg_m2": [
+        0.000514818373,
+        4.69342e-07,
+        -2.05756e-07,
+        0.000693016263,
+        1.234842e-06,
+        0.000381665152
+      ]
+    }
   }
 }

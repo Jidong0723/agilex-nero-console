@@ -958,6 +958,79 @@
     return broker.hardware_mode || "IDLE";
   }
 
+  const mountLabels = { table: "桌面安装（−Z）", side: "侧面安装（−X）", custom: "自定义（已有配置）" };
+  const impedanceGainKeys = ["kp", "kd"];
+  let impedanceSettingsSaving = false;
+  const editedImpedanceGains = new Set();
+
+  function renderImpedanceSettings() {
+    const display = $("gravity-settings");
+    if (!display) return;
+    const settings = state.osc?.impedance?.gravity_settings;
+    const vector = settings?.base_gravity_m_s2;
+    display.textContent = vector
+      ? `当前：${mountLabels[settings.mount] || "安装方式未知"} · 基座重力 [${vector.map(value => value.toFixed(2)).join(", ")}] m/s² · ${settings.tool_profile === "agx_gripper" ? "AGX 夹爪 " + settings.tool_mass_kg.toFixed(2) + " kg" : settings.tool_profile}`
+      : settings?.error || "等待重力配置";
+    const authority = state.osc?.authority;
+    const canSave = !impedanceSettingsSaving && session().state === "IDLE"
+      && authority?.hardware_mode === "HOLD" && ["HOLDING", "SUSPENDED"].includes(authority.servo_mode)
+      && authority.feedback_fresh && authority.safety_state === "NORMAL";
+    for (const mount of ["table", "side"]) {
+      const button = $(`gravity-${mount}`);
+      const selected = settings?.mount === mount;
+      button.setAttribute("aria-pressed", String(selected));
+      button.disabled = !canSave || selected;
+    }
+    const gainsAvailable = impedanceGainKeys.every(key => Array.isArray(settings?.[key]) && settings[key].length === 7);
+    for (const key of impedanceGainKeys) {
+      const input = $(`impedance-${key}`);
+      if (gainsAvailable && !editedImpedanceGains.has(key)) {
+        const values = settings[key];
+        const shared = values.every(value => value === values[0]);
+        input.value = shared ? values[0] : "";
+        input.placeholder = shared ? "" : "各关节当前值不同";
+      }
+      input.disabled = !canSave || !gainsAvailable;
+    }
+    $("impedance-gains-save").disabled = !canSave || !gainsAvailable;
+  }
+
+  async function saveImpedanceSettings(path, payload) {
+    if (impedanceSettingsSaving) return;
+    impedanceSettingsSaving = true;
+    renderImpedanceSettings();
+    const message = $("impedance-settings-result");
+    try {
+      const result = await api(path, "POST", payload);
+      if (state.osc?.impedance) state.osc.impedance.gravity_settings = result.gravity_settings;
+      if (payload.kp) editedImpedanceGains.clear();
+      message.textContent = "已保存。下次开启阻抗时生效。";
+    } catch (error) {
+      message.textContent = `保存失败：${error.message}`;
+    } finally {
+      impedanceSettingsSaving = false;
+      renderImpedanceSettings();
+    }
+  }
+
+  function hardwareWorkspaceWarning(mode) {
+    if (mode !== "hardware" || state.osc?.authority?.feedback_fresh !== true) return "";
+    const pose = state.osc?.transport?.hardware_feedback?.tcp_pose?.position_m;
+    const workspace = state.osc?.workspace;
+    if (!pose?.every(Number.isFinite) || pose.length !== 3 ||
+        workspace?.min_xyz_m?.length !== 3 || workspace?.max_xyz_m?.length !== 3) return "";
+    const outside = pose.flatMap((value, index) => {
+      const lower = index === 2 && Number.isFinite(workspace.min_tcp_z_m)
+        ? Math.max(workspace.min_tcp_z_m, workspace.min_xyz_m[2]) : workspace.min_xyz_m[index];
+      const upper = workspace.max_xyz_m[index];
+      return value < lower || value > upper
+        ? [`${"XYZ"[index]} = ${value.toFixed(3)} m（允许 ${lower.toFixed(3)} 到 ${upper.toFixed(3)} m）`] : [];
+    });
+    return outside.length
+      ? `末端已超出工作区：${outside.join("、")}。请用示教模式移回工作区，切回 HOLD 后连接网页摇杆。`
+      : "";
+  }
+
   function requestIntent() {
     const current = session();
     if (!state.webAdapterActive || current.state !== "ACTIVE" || current.client_id !== clientId) return;
@@ -1010,7 +1083,13 @@
       requestIntent();
     };
     element.addEventListener("pointerdown", (event) => {
+      const warning = hardwareWorkspaceWarning(session().execution_mode || $("execution-mode")?.value);
+      if (warning) {
+        phase(warning, true);
+        return;
+      }
       if (!state.webAdapterActive || entry.pointerId != null) return;
+      if (event.button !== 0) return;
       event.preventDefault();
       entry.pointerId = event.pointerId;
       element.setPointerCapture?.(event.pointerId);
@@ -1156,10 +1235,15 @@
       button.classList.toggle("primary", (osc.output_mode || "cpv") === mode);
       button.title = outputSwitch.reason || "选择下一次启动的输出模式，不自动运动";
     }
+    const mitVelocity = osc.transport?.last_cpv_dispatch?.mit_sent_reference?.v_des_rad_s;
+    const mitTracking = osc.output_mode === "impedance" && osc.diagnostics?.trajectory_state === "RUNNING"
+      && mitVelocity?.length === 7 && mitVelocity.every(Number.isFinite);
     if ($("output-mode-note")) $("output-mode-note").textContent =
-      `当前选择：${osc.output_mode === "impedance" ? "阻抗控制（裸法兰重力模型，忽略夹爪质量）" : "原控制 CPV"}。` +
+      `当前选择：${osc.output_mode === "impedance" ? "阻抗控制" : "原控制 CPV"}。` +
       (outputSwitch.reason || "停稳后可选择；切换结束旧会话，再次连接时从实测姿态启动。") +
+      (mitTracking ? ` MIT 最近一批 |v_des| 最大值：${Math.max(...mitVelocity.map(Math.abs)).toFixed(3)} rad/s。` : "") +
       (outputSwitch.selection_error ? ` ${outputSwitch.selection_error}` : "");
+    renderImpedanceSettings();
     const broker = osc.authority || {};
     const transport = osc.transport || {};
     const command = osc.command || {};
@@ -1269,7 +1353,8 @@
     if ($("reanchor")) $("reanchor").textContent = "重新对齐摇杆";
     const picoLine = $("pico-connection");
     document.querySelector(".intent-readout span")?.replaceChildren("OSC 当前目标 TCP");
-    if (picoLine) picoLine.textContent = "服务端按固定周期将摇杆输入转换为目标 TCP。";
+    if (picoLine) picoLine.textContent = hardwareWorkspaceWarning(current.execution_mode || $("execution-mode")?.value) ||
+      "服务端按固定周期将摇杆输入转换为目标 TCP。";
     updateInputView();
     $("hold").disabled = !transport.connected;
     $("freedrive").disabled = !transport.connected;
@@ -1347,6 +1432,11 @@
 
   async function connectWebAdapter() {
     if (state.connecting) return;
+    const warning = hardwareWorkspaceWarning($("execution-mode").value);
+    if (warning) {
+      phase(warning, true);
+      return;
+    }
     resetWebAdapter();
     const generation = state.requestGeneration;
     state.connecting = true;
@@ -1638,6 +1728,18 @@
   }
 
   attachStick("xy");
+  for (const key of impedanceGainKeys) {
+    $(`impedance-${key}`).oninput = () => editedImpedanceGains.add(key);
+  }
+  $("gravity-table").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [0, 0, -1] });
+  $("gravity-side").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [-1, 0, 0] });
+  $("impedance-gains-form").onsubmit = (event) => {
+    event.preventDefault();
+    if ($("impedance-gains-save").disabled) return;
+    const gains = Object.fromEntries(impedanceGainKeys
+      .map(key => [key, Array(7).fill($(`impedance-${key}`).valueAsNumber)]));
+    void saveImpedanceSettings("/api/osc/impedance-gains", gains);
+  };
   attachStick("right");
   buildPi05Card();
   window.NeroInferencePanel.initialize(api, (value) => { state.pi05 = value; renderPi05(); }, phase);

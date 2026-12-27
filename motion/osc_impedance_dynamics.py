@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from motion.osc_output import normalize_gravity_direction
 
 JOINT_COUNT = 7
 V120_TORQUE_LIMIT_NM = [16.0] * JOINT_COUNT
@@ -89,11 +90,13 @@ class GravityModel:
     """Lazy Pinocchio gravity model. Payload is attached at the fixed tool frame."""
 
     def __init__(self, urdf: str | Path, conventions: Any = None, tool_profiles: dict[str, Any] | None = None,
-                 model_revision: str = "official-nero-2dc30fca68cbf4e04d1d0bc15c123d026380ece7") -> None:
+                 model_revision: str = "official-nero-2dc30fca68cbf4e04d1d0bc15c123d026380ece7",
+                 *, gravity_direction=(0, 0, -1)) -> None:
         self.urdf = Path(urdf)
         self.mapping = NeroJointMapping(conventions)
         self.tool_profiles = copy.deepcopy(tool_profiles or {})
         self.model_revision = model_revision
+        self.gravity_direction = normalize_gravity_direction(gravity_direction)
         self._pin = None
         self._model = None
         self._data = None
@@ -111,10 +114,9 @@ class GravityModel:
         self._base_model = pin.buildModelFromUrdf(urdf_argument)
         if self._base_model.nq != 7 or self._base_model.nv != 7:
             raise ValueError("NERO gravity model must be 7-DOF")
-        self._base_model.gravity.linear = np.array([0.0, 0.0, -9.81], dtype=float)
-        profile = self.tool_profiles.get(tool_profile, {"mass_kg": 0.0, "com_xyz_m": [0.0] * 3,
-                                                          "inertia_kg_m2": [0.0] * 6, "enabled": True,
-                                                          "validated": True})
+        self._base_model.gravity.linear = 9.81 * np.asarray(self.gravity_direction)
+        profile = ({"mass_kg": 0.0, "enabled": True, "validated": True}
+                   if tool_profile == "bare_flange" else self.tool_profiles.get(tool_profile))
         if not isinstance(profile, dict) or not profile.get("enabled", False) or not profile.get("validated", False):
             raise ValueError(f"tool profile {tool_profile!r} is not enabled and validated")
         mass = float(profile.get("mass_kg", 0.0))
@@ -299,12 +301,14 @@ class GravityReadonlyProcess:
     """Synchronous JSONL client for the dedicated Pinocchio interpreter."""
 
     def __init__(self, python: str | Path, script: str | Path, urdf: str | Path,
-                 conventions: Any = None, tool_profiles: dict[str, Any] | None = None) -> None:
+                 conventions: Any = None, tool_profiles: dict[str, Any] | None = None,
+                 *, gravity_direction=(0, 0, -1)) -> None:
         self.python = Path(python)
         self.script = Path(script)
         self.urdf = Path(urdf)
         self.conventions = copy.deepcopy(conventions if isinstance(conventions, list) else [])
         self.tool_profiles = copy.deepcopy(tool_profiles or {})
+        self.gravity_direction = normalize_gravity_direction(gravity_direction)
         self._lock = threading.RLock()
         self._process = None
         self._next_id = 1
@@ -315,7 +319,8 @@ class GravityReadonlyProcess:
         self._process = subprocess.Popen(
             [str(self.python), "-u", str(self.script), "--urdf", str(self.urdf),
              "--joint-conventions-json", json.dumps(self.conventions, separators=(",", ":")),
-             "--tool-profiles-json", json.dumps(self.tool_profiles, separators=(",", ":"))],
+             "--tool-profiles-json", json.dumps(self.tool_profiles, separators=(",", ":")),
+             "--gravity-direction-json", json.dumps(self.gravity_direction, separators=(",", ":"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

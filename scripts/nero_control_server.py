@@ -1391,6 +1391,10 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
             if self.path == "/api/osc/output-mode":
                 return self._json_ok(self.broker.osc_output_mode(
                     str(body.get("mode", "")), str(body.get("client_id", ""))))
+            if self.path == "/api/osc/base-gravity":
+                return self._json_ok(self.broker.osc_set_base_gravity(body.get("direction")))
+            if self.path == "/api/osc/impedance-gains":
+                return self._json_ok(self.broker.osc_set_impedance_gains(body.get("kp"), body.get("kd")))
             if self.path == "/api/osc/command":
                 if body.get("type") in {"hold", "freedrive", "gripper"}:
                     web = self.runtime.require_adapters().web

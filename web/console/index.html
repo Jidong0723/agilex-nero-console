@@ -83,6 +83,24 @@
       <button id="apply-cpv-profile" class="button" type="button">设置整组硬件 CPV 参数</button>
       <button id="read-cpv-profile" class="button quiet" type="button">刷新硬件读回值</button>
       <p id="cpv-maintenance-result" class="result" role="status"></p>
+      <section class="osc-tuning-maintenance" aria-label="阻抗控制">
+        <h3>阻抗控制</h3>
+        <p>结束遥操并进入无故障的 HOLD 后可保存。设置在下次开启阻抗时生效。</p>
+        <p id="gravity-settings" class="result">等待重力配置</p>
+        <div class="button-row">
+          <button id="gravity-table" class="button" type="button" aria-pressed="false" disabled>桌面安装（−Z）</button>
+          <button id="gravity-side" class="button" type="button" aria-pressed="false" disabled>侧面安装（−X）</button>
+        </div>
+        <form id="impedance-gains-form">
+          <p>同一组增益应用于 J1–J7。</p>
+          <div class="button-row">
+            <label>Kp（N·m/rad） <input id="impedance-kp" type="number" min="0" max="500" step="any" inputmode="decimal" required disabled></label>
+            <label>Kd（N·m·s/rad） <input id="impedance-kd" type="number" min="0" max="5" step="any" inputmode="decimal" required disabled></label>
+          </div>
+          <button id="impedance-gains-save" class="button" type="submit" disabled>保存 Kp / Kd</button>
+        </form>
+        <p id="impedance-settings-result" class="result" role="status"></p>
+      </section>
       <section class="osc-tuning-maintenance" aria-label="OSC 软件控制参数">
         <h3>OSC 软件控制参数</h3>
         <p>整组应用后从下一控制周期生效。运行中调参会影响跟踪响应；硬件 CPV 参数在上方单独设置。</p>
@@ -98,6 +116,6 @@
   <script src="inference_help.js?v=20261012-connection-v3"></script>
   <script src="inference_panel.js?v=20261012-connection-v3"></script>
   <script src="inference_startup.js?v=20261011-startup-v1"></script>
-  <script src="app.js?v=web-intent-v1"></script>
+  <script src="app.js?v=mit-settings-v3"></script>
 </body>
 </html>

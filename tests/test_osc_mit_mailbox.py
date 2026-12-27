@@ -169,8 +169,42 @@ class MitMailboxSchedulingTests(unittest.TestCase):
         self.assertEqual(self.frames, [])
         self.assertIsNone(self.owner.cpv_diagnostics()["impedance_reference"])
 
-    def test_stop_and_ownership_boundaries_interrupt_each_joint_and_old_session(self):
-        for reason in ("HOLD", "stop", "fault", "emergency", "session end", "authority handoff", "mode switch"):
+    def test_web_release_finishes_inflight_batch_and_sends_hold_next(self):
+        old = self.ready()
+        inflight = self.offer(old)
+        def release(index):
+            if index == 2:
+                pending = self.offer(old)
+                result = self.servo.request_web_hold("test", "test", "web joystick released")
+                self.assertTrue(result["ok"])
+                self.assertEqual(self.owner.wait_cpv_result(pending, .01)["status"], "revoked")
+        self.frame_hook = release
+        self.send(0)
+        self.assertEqual(self.owner.wait_cpv_result(inflight, .01)["status"], "sent")
+        self.assertEqual([frame["joint_index"] for frame in self.frames], list(range(1, 8)))
+        self.assertEqual(self.servo.trajectory_state, "BRAKING")
+        self.frame_hook = lambda index: None
+        brake = self.ready()
+        self.assertEqual(brake["impedance_command"]["reference_action"], "hold")
+        stop = self.offer(brake)
+        self.send(20)
+        self.assertEqual(self.owner.wait_cpv_result(stop, .01)["status"], "sent")
+        self.assertEqual(self.owner.cpv_diagnostics()["impedance_reference"]["velocity_rad_s"], [0] * 7)
+        self.fixture.hardware.trigger_safety_fault.assert_not_called()
+
+    def test_hold_rejects_old_batch_while_waiting_to_start_first_joint(self):
+        revision = self.offer(self.ready())
+        send = self.owner.backend.send_impedance_command
+        def before_first_frame(command, execute_guard):
+            self.servo.request_hardware_hold("operator HOLD")
+            return send(command, execute_guard)
+        self.owner.backend.send_impedance_command = before_first_frame
+        self.send(0)
+        self.assertEqual(self.owner.wait_cpv_result(revision, .01)["status"], "revoked")
+        self.assertEqual(self.frames, [])
+
+    def test_hard_stop_and_ownership_boundaries_interrupt_each_joint_and_old_session(self):
+        for reason in ("hard stop generation", "fault", "emergency", "session end", "authority handoff", "mode switch"):
             with self.subTest(reason=reason):
                 case = MitMailboxSchedulingTests()
                 case.setUp()
@@ -179,8 +213,8 @@ class MitMailboxSchedulingTests(unittest.TestCase):
                     case.offer(old)
                     def boundary(index):
                         if index == 2:
-                            if reason in {"HOLD", "stop"}:
-                                case.servo.request_hardware_hold(reason)
+                            if reason == "hard stop generation":
+                                case.owner.revoke_cpv_before_generation(0, int(old["target_generation"]) + 1, reason)
                             else:
                                 case.authority.transition(ArmWriter.SAFETY, ServoMode.SUSPENDED, reason, advance_epoch=True)
                                 case.owner.advance_epoch(1)

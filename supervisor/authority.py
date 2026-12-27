@@ -489,6 +489,10 @@ class HardwareTxOwner:
             previous_target = self._cpv_last_target
             previous_velocity = self._cpv_last_velocity
             output_mode = entry.get("output_mode", "cpv")
+            if ((output_mode == "impedance" or entry.get("cpv_reference") is not None)
+                    and entry.get("gate_ok") is not True):
+                label = "MIT" if output_mode == "impedance" else "CPV"
+                raise RuntimeError(f"{label} reference rejected by final safety gate")
             prior_mode = getattr(self, "_osc_last_output_mode", "cpv")
             if (output_mode == "impedance" or prior_mode == "impedance") and (
                     output_mode != prior_mode or int(entry["epoch"]) != getattr(self, "_osc_last_output_epoch", None)):
@@ -515,8 +519,6 @@ class HardwareTxOwner:
                 velocity = reference_candidate["velocity_rad_s"]
                 final_gate_limited = reference_candidate["limited"]
             elif entry.get("cpv_reference") is not None:
-                if not entry.get("gate_ok"):
-                    raise RuntimeError("CPV reference rejected by final safety gate")
                 from motion.osc_cpv_reference import CpvReference
                 if self._cpv_reference is None or prior_mode != output_mode:
                     self._cpv_reference = CpvReference()
@@ -557,14 +559,24 @@ class HardwareTxOwner:
                 command["dq_des_rad_s"] = list(velocity)
                 from motion.osc_impedance_reference import torque_diagnostics
                 command["torque_diagnostics"] = torque_diagnostics(command, values)
+                batch_started = False
+                epoch = int(entry["epoch"])
+                generation = int(entry.get("target_generation", -1))
+
                 def mit_guard():
-                    # Stop/ownership barriers only. Ordinary input refreshes
-                    # must not interrupt a seven-joint batch already started.
-                    with self._epoch_lock:
-                        current = (int(entry["epoch"]) == self._epoch and self._pending_epoch is None
-                            and self._exclusive_category is None
-                            and int(entry.get("target_generation", -1)) >= self._cpv_stop_generation_barrier.get(int(entry["epoch"]), -1))
-                    return current and (not callable(guard) or guard())
+                    nonlocal batch_started
+                    if callable(guard) and not guard():
+                        return False
+                    with self._epoch_lock, self._cpv_lock:
+                        if epoch != self._epoch or self._pending_epoch is not None or self._exclusive_category is not None:
+                            return False
+                        # A controlled brake fences the first frame. Once the
+                        # batch starts, only a hard stop or handoff may cut it.
+                        barrier = self._cpv_stop_generation_barrier if batch_started else self._cpv_generation_barrier
+                        if generation < barrier.get(epoch, -1):
+                            return False
+                        batch_started = True
+                        return True
                 try:
                     result = self.backend.send_impedance_command(command, execute_guard=mit_guard)
                 except PermissionError as exc:

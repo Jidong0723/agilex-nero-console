@@ -6,7 +6,8 @@ to be integrated by OSC. Failed/partial batches must not commit a candidate.
 from __future__ import annotations
 
 import math
-import threading
+
+from motion.osc_joint_reference import JointReference, shape_joint_velocity
 
 
 def vector(values, name):
@@ -18,17 +19,7 @@ def vector(values, name):
     return result
 
 
-class ImpedanceReference:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._state = None
-
-    def snapshot(self):
-        with self._lock:
-            return None if self._state is None else {
-                k: list(v) if isinstance(v, list) else v for k, v in self._state.items()
-            }
-
+class ImpedanceReference(JointReference):
     def prepare(self, command, velocity, *, started_perf_ns, epoch, generation,
                 max_speed, max_acceleration):
         measured = vector(command["feedback_q_rad"], "measured position")
@@ -48,17 +39,9 @@ class ImpedanceReference:
             q = measured if reset else state["position_rad"]
             v = [0.0] * 7
         else:
-            speed, acc = float(max_speed), float(max_acceleration)
-            if not math.isfinite(speed) or not math.isfinite(acc) or speed <= 0 or acc <= 0:
-                raise ValueError("MIT reference needs finite positive motion limits")
-            v = [max(prior - acc * dt, min(prior + acc * dt, max(-speed, min(speed, d))))
-                 for d, prior in zip(desired, state["velocity_rad_s"])]
-            # Measured-state safety clipping takes priority over acceleration
-            # shaping, including nonzero reduced-speed commands.
-            mask = command.get("reference_gate_mask", [False] * 7)
-            if len(mask) != 7:
-                raise ValueError("invalid MIT reference gate mask")
-            v = [d if gated else x for gated, d, x in zip(mask, desired, v)]
+            v = shape_joint_velocity(desired, state["velocity_rad_s"],
+                                     command.get("reference_gate_mask", [False] * 7),
+                                     dt=dt, max_speed=max_speed, max_acceleration=max_acceleration, mode="MIT")
             q = [p + x * dt for p, x in zip(state["position_rad"], v)]
         limits = command.get("reference_limits")
         if not limits:
@@ -71,10 +54,6 @@ class ImpedanceReference:
             "token": list(token), "action": action, "dt_s": dt,
             "limited": any(abs(a - b) > 1e-9 for a, b in zip(v, desired))}
         return candidate
-
-    def commit(self, candidate):
-        with self._lock:
-            self._state = {k: list(v) if isinstance(v, list) else v for k, v in candidate.items()}
 
 
 def torque_diagnostics(command, q_des):

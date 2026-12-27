@@ -35,6 +35,16 @@ class InferenceGripperTests(unittest.TestCase):
                 result=robot.command_gripper(mode,width,.8)
             self.assertTrue(result['ok']); sleep.assert_called_once_with(.25)
 
+    def test_teleoperation_open_grip_and_position_dispatch_without_wait(self):
+        for mode, width in [('position', .04), ('open', None), ('grip', None)]:
+            with self.subTest(mode=mode):
+                robot, _ = self.robot()
+                with patch('nero_backend.robot.time.sleep', side_effect=AssertionError('sender must not sleep')):
+                    result = robot.command_gripper(mode, width, .8, continuous=True)
+                self.assertTrue(result['sent'])
+                self.assertTrue(result['feedback_pending'])
+                self.assertEqual(len(robot.gripper.commands), 1)
+
     def test_invalid_values_health_and_cpv_are_not_bypassed(self):
         robot,_=self.robot()
         for width,force in [(float('nan'),.8),(.04,float('inf')),(-1,.8),(.2,.8),(.04,4)]:

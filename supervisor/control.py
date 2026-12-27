@@ -1662,6 +1662,24 @@ class OperationalSpaceController:
             handoff_lock=self._handoff_lock, switch_guard=switch_guard)
         return {"ok": True, "state": self.osc_state()}
 
+    def _guard_impedance_settings(self) -> None:
+        control = self.status().get("control") or {}
+        authority = self.authority_status(control)
+        if (control.get("mode") != "HOLD" or authority["servo_mode"] not in {"HOLDING", "SUSPENDED"}
+                or not authority["feedback_fresh"] or authority["safety_state"] != "NORMAL"
+                or getattr(self, "_cpv_replay_running", False) or self.osc_stream_active()):
+            raise PermissionError("Impedance settings can only change in idle hardware HOLD")
+
+    def osc_set_base_gravity(self, direction) -> dict[str, Any]:
+        settings = self._osc.configure_impedance_gravity(
+            direction, handoff_lock=self._handoff_lock, guard=self._guard_impedance_settings)
+        return {"ok": True, "gravity_settings": settings}
+
+    def osc_set_impedance_gains(self, kp, kd) -> dict[str, Any]:
+        settings = self._osc.configure_impedance_gains(
+            kp, kd, handoff_lock=self._handoff_lock, guard=self._guard_impedance_settings)
+        return {"ok": True, "gravity_settings": settings}
+
     def osc_state(self) -> dict[str, Any]:
         servo = dict(self._osc.status())
         session = servo.get("session")
@@ -1674,7 +1692,7 @@ class OperationalSpaceController:
             estimated_tcp = dict(execution_sample["estimated_tcp_pose"])
         if isinstance(execution_sample.get("measured_tcp_pose"), dict):
             measured_tcp = dict(execution_sample["measured_tcp_pose"])
-        elif isinstance(solver.get("tcp"), dict):
+        elif "measured_tcp_pose" not in execution_sample and isinstance(solver.get("tcp"), dict):
             try:
                 estimated_tcp = pose_from_tcp(solver["tcp"])
                 measured_tcp = estimated_tcp
@@ -2308,9 +2326,12 @@ class OperationalSpaceController:
         self._require_operational_control(allow_stale=True)
         reason = f"operator requested gripper {mode}"
         osc_before = self._osc.status().get("session") or {}
+        observed_epoch = self.supervisor.snapshot().epoch
         # Gripper I/O does not change the arm control mode. Keep an active
         # teleoperation session; arm mode transitions still take over.
         osc_preserved = osc_before.get("state") == "ACTIVE"
+        if osc_preserved and osc_before.get("execution_mode") != "hardware":
+            raise RuntimeError("Hardware gripper commands require a hardware session or idle HOLD")
         revoked = None if osc_preserved else self._operator_takeover("gripper", reason)
         requested = {
             "type": "gripper",
@@ -2320,6 +2341,18 @@ class OperationalSpaceController:
             "preserve_on_freedrive": preserve_on_freedrive,
         }
         def command() -> dict[str, Any]:
+            if osc_preserved:
+                deadline = time.perf_counter_ns() + 60_000_000
+                def still_active():
+                    authority = self.supervisor.snapshot()
+                    return (time.perf_counter_ns() <= deadline
+                            and authority.epoch == observed_epoch
+                            and authority.writer is ArmWriter.SERVO
+                            and authority.servo_mode in {ServoMode.TRACKING, ServoMode.HOLDING})
+                return self.robot.call(
+                    "p2", "command_gripper", mode, width_m, force_n, preserve_on_freedrive,
+                    continuous=True, command_epoch=observed_epoch, category="gripper",
+                    execute_guard=still_active, dispatch_timeout_s=.08)
             arm_hold = None
             control_mode = self.robot.get_control_state().get("mode")
             should_hold = control_mode == "FREEDRIVE" or (

@@ -10,6 +10,7 @@ from typing import Any, Callable
 from shared.schemas import ExecutedAction, GripperState, RobotState, as_list, jsonable, now_iso, unwrap_msg
 from shared.cpv_profile import CV_MAX, joint_values, profile_value
 from motion.safety import SafetyConfig, SafetyLayer, arm_status_has_error, arm_status_is_no_solution_only
+from nero_backend.joint_output import send_cpv_positions, wait_for_arm_mode_revision, wait_for_joint_velocity_settled
 
 
 class MotionPreempted(RuntimeError):
@@ -677,6 +678,8 @@ class NeroRobot:
         width_m: float | None = None,
         force_n: float = 1.0,
         preserve_on_freedrive: bool = False,
+        *,
+        continuous: bool = False,
     ) -> dict[str, Any]:
         self._require_connected()
         requested_preserve_on_freedrive = bool(preserve_on_freedrive)
@@ -714,10 +717,10 @@ class NeroRobot:
 
         before = self.read_gripper()
         before_health = self._gripper_health(before)
-        if inference_position:
+        if inference_position or continuous:
             # Called by the existing sole hardware sender. Return a dispatch
             # receipt, not an arrival confirmation; never sleep on that sender.
-            ready = (bool(self._cpv_stream_started) and self._control_mode != "FREEDRIVE"
+            ready = (self.continuous_stream_active() and self._control_mode != "FREEDRIVE"
                      and not self._gripper_requires_enable_clear and before_health.get("ok", False))
             command = None
             if ready:
@@ -726,9 +729,10 @@ class NeroRobot:
             sent = bool(command and command.get("ok") and command.get("value") is not False)
             reason = ("sent; feedback confirmation pending" if sent else
                       str(command.get("error", "gripper send failed")) if command else
-                      "active CPV and a healthy enabled gripper are required; recover in HOLD")
+                      "an active arm stream and a healthy enabled gripper are required; recover in HOLD")
             return {
-                "ok": sent, "sent": sent, "mode": mode, "requested_mode": "position_inference",
+                "ok": sent, "sent": sent, "mode": mode,
+                "requested_mode": "position_inference" if inference_position else mode,
                 "target_width_m": width_m, "force_n": force_n, "reason": reason,
                 "feedback_pending": sent, "feedback_confirmed": False, "target_reached": None,
                 "command": command, "commands": [command] if command else [],
@@ -981,20 +985,17 @@ class NeroRobot:
             "state": "starting", "started_monotonic_ns": started_ns,
             "joint_index": None, "joint_target_rad": None,
         }
-        joint_sent_ns: list[int] = []
+
+        def report_progress(index, value):
+            self._cpv_dispatch_progress = {
+                "state": "sending", "started_monotonic_ns": started_ns,
+                "joint_index": index, "joint_target_rad": value,
+                "sent_joint_count": index - 1,
+            }
+
         with self._command_lock:
             cpv_entry = self._enter_cpv_stream_if_needed()
-            move = getattr(self.robot, "move_cpv_pos", None)
-            if move is None:
-                raise RuntimeError("NERO SDK does not expose move_cpv_pos")
-            for index, value in enumerate(values, start=1):
-                self._cpv_dispatch_progress = {
-                    "state": "sending", "started_monotonic_ns": started_ns,
-                    "joint_index": index, "joint_target_rad": value,
-                    "sent_joint_count": len(joint_sent_ns),
-                }
-                move(joint_index=index, pos=value)
-                joint_sent_ns.append(time.monotonic_ns())
+            joint_sent_ns = send_cpv_positions(self.robot, values, before_joint=report_progress)
         finished_ns = time.monotonic_ns()
         self._cpv_dispatch_progress = {
             "state": "completed", "started_monotonic_ns": started_ns,
@@ -1067,17 +1068,7 @@ class NeroRobot:
         }
 
     def _wait_for_cpv_mode_revision(self, baseline_revision: int, timeout: float) -> dict[str, Any] | None:
-        deadline = time.monotonic() + max(0.05, timeout)
-        while time.monotonic() < deadline:
-            snapshot = self.arm_status_snapshot()
-            if (
-                int(snapshot.get("revision") or 0) > int(baseline_revision)
-                and snapshot.get("ctrl_mode") == 0x01
-                and snapshot.get("mode_feedback") == 0x05
-            ):
-                return snapshot
-            time.sleep(0.005)
-        return None
+        return wait_for_arm_mode_revision(self.arm_status_snapshot, int(baseline_revision), 0x05, max(0.05, timeout))
 
     def can_dispatch_diagnostics(self, *, consume_slow: bool = False) -> dict[str, Any]:
         """Read bounded SDK/CAN TX diagnostics without issuing a CAN query."""
@@ -1159,13 +1150,9 @@ class NeroRobot:
         joints = [float(value) for value in state.joint_angles_rad]
         if len(joints) != 7 or not all(math.isfinite(value) for value in joints):
             raise RuntimeError("CPV position handoff requires fresh seven-joint feedback")
-        move = getattr(self.robot, "move_cpv_pos", None)
-        if move is None:
-            raise RuntimeError("NERO SDK does not expose move_cpv_pos for CPV handoff")
         try:
             with self._command_lock:
-                for index, value in enumerate(joints, start=1):
-                    move(joint_index=index, pos=value)
+                send_cpv_positions(self.robot, joints)
             if not self._wait_joint_velocity_settled(timeout=timeout):
                 raise RuntimeError("CPV position hold was sent but joint motion did not settle")
         finally:
@@ -1203,24 +1190,18 @@ class NeroRobot:
     ) -> bool:
         threshold = float(self.motion_config.get("cpv_handoff_velocity_tolerance_rad_s", 0.04))
         required_samples = int(self.motion_config.get("cpv_handoff_stable_samples", 3))
-        deadline = time.monotonic() + max(0.1, timeout)
-        stable_samples = 0
-        while time.monotonic() < deadline:
+        def read_velocities():
             state = self.read_state(include_motor_states=True)
-            velocities: list[float] = []
+            velocities = []
             for item in state.motor_states:
                 payload = unwrap_msg(item)
                 value = payload.get("velocity") if isinstance(payload, dict) else getattr(payload, "velocity", None)
-                if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                    velocities.append(abs(float(value)))
-            if len(velocities) == 7 and max(velocities, default=0.0) <= threshold:
-                stable_samples += 1
-                if stable_samples >= required_samples:
-                    return True
-            else:
-                stable_samples = 0
-            time.sleep(poll_interval)
-        return False
+                velocities.append(value)
+            return velocities
+
+        return wait_for_joint_velocity_settled(
+            read_velocities, timeout=max(0.1, timeout), threshold=threshold,
+            required_samples=required_samples, poll_interval=poll_interval)
 
     def _read_stable_follower_joints(
         self, timeout: float = 0.8, poll_interval: float = 0.04

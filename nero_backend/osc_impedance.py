@@ -4,6 +4,11 @@ from __future__ import annotations
 import math
 import time
 
+from motion.osc_output import IMPEDANCE_GAIN_LIMITS
+from nero_backend.joint_output import (
+    send_cpv_positions, send_joint_batch, wait_for_arm_mode_revision, wait_for_joint_velocity_settled,
+)
+
 
 class ImpedanceHardware:
     def __init__(self, backend) -> None:
@@ -34,7 +39,8 @@ class ImpedanceHardware:
         # This is a protocol bound, not an interaction-safety limit.
         if any(abs(v) > 45 for v in values["dq_des_rad_s"]):
             raise ValueError("MIT desired velocity outside firmware range")
-        if any(not 0 <= x <= 500 for x in values["kp"]) or any(not 0 <= x <= 5 for x in values["kd"]):
+        if any(not 0 <= value <= maximum
+               for name, maximum in IMPEDANCE_GAIN_LIMITS.items() for value in values[name]):
             raise ValueError("MIT gains outside firmware range")
         caps = [24, 24, 16, 16, 8, 8, 8] if str(self.backend.sdk_config.get("firmware")) == "default" else [16] * 7
         if any(abs(t) > cap for t, cap in zip(values["tau_ff_nm"], caps)):
@@ -53,15 +59,11 @@ class ImpedanceHardware:
 
     def _wait_mode(self, baseline, *, entering):
         b = self.backend
-        expected = 0x04 if str(b.sdk_config.get("firmware")) == "default" else 0x06
-        deadline = time.monotonic() + float(self.config.get("enter_timeout_s" if entering else "exit_timeout_s", 1.0))
-        while time.monotonic() < deadline:
-            sample = b.arm_status_snapshot()
-            if int(sample.get("revision") or 0) > baseline and sample.get("ctrl_mode") == 1:
-                matches = sample.get("mode_feedback") == expected
-                if matches if entering else sample.get("mode_feedback") == 0x05:
-                    return sample
-            time.sleep(0.005)
+        mit_mode = 0x04 if str(b.sdk_config.get("firmware")) == "default" else 0x06
+        timeout = float(self.config.get("enter_timeout_s" if entering else "exit_timeout_s", 1.0))
+        sample = wait_for_arm_mode_revision(b.arm_status_snapshot, baseline, mit_mode if entering else 0x05, timeout)
+        if sample is not None:
+            return sample
         raise RuntimeError(f"MIT {'entry' if entering else 'exit'} mode confirmation timed out: {b.arm_status_snapshot()}")
 
     def enter(self, entry_factory, config, entry_guard=None):
@@ -109,20 +111,18 @@ class ImpedanceHardware:
         return {"ok": True, "impedance_mode_entry": self.last_entry}
 
     def _send(self, values, guard=None, command=None):
-        times = []
-        for index in range(7):
-            if guard is not None and not guard():
-                error = PermissionError("MIT batch authority revoked")
-                error.partial_batch = bool(times)
-                raise error
+        def send_joint(joint):
             if command is not None:
                 self.validate(command)
-            self.backend.robot.move_mit(joint_index=index + 1,
+            index = joint - 1
+            self.backend.robot.move_mit(joint_index=joint,
                 p_des=values["q_des_rad"][index], v_des=values["dq_des_rad_s"][index],
                 kp=values["kp"][index], kd=values["kd"][index], t_ff=values["tau_ff_nm"][index])
-            times.append(time.monotonic_ns())
+        times = send_joint_batch(send_joint, guard=guard)
         return {"ok": True, "joint_sent_monotonic_ns": times,
             "finished_monotonic_ns": times[-1], "batch_skew_ms": (times[-1] - times[0]) / 1e6,
+            "mit_sent_reference": {"q_des_rad": list(values["q_des_rad"]),
+                                   "v_des_rad_s": list(values["dq_des_rad_s"])},
             "tau_ff_nm": values["tau_ff_nm"], "output_mode": "impedance"}
 
     def send(self, command, guard=None):
@@ -160,19 +160,20 @@ class ImpedanceHardware:
                 baseline = int(b.arm_status_snapshot().get("revision") or 0)
                 b.robot.set_motion_mode(cpv)
                 confirmed = self._wait_mode(baseline, entering=False)
-                q = b._read_stable_follower_joints(timeout=float(self.config.get("exit_timeout_s", 1)))
+                timeout = float(self.config.get("exit_timeout_s", 1))
+                q = b._read_stable_follower_joints(timeout=timeout)
                 q = self.vector(q, "MIT exit feedback")
                 # Fresh measured hold, not an old CPV or MIT reference. All
                 # writes still occur inside the unique Transport Owner thread.
-                for index, position in enumerate(q, 1):
-                    b.robot.move_cpv_pos(joint_index=index, pos=position)
-                q = b._read_stable_follower_joints(timeout=float(self.config.get("exit_timeout_s", 1)))
-                self.vector(q, "MIT exit settled feedback")
-                feedback = b.read_cached_osc_feedback() if hasattr(b, "read_cached_osc_feedback") else None
-                if feedback is not None:
-                    velocities = self.vector(feedback.get("joint_velocity_rad_s"), "MIT exit measured velocity")
-                    if max(abs(v) for v in velocities) > .005:
-                        raise RuntimeError("MIT exit joints not settled")
+                send_cpv_positions(b.robot, q)
+                deadline = time.monotonic() + timeout
+                q = self.vector(b._read_stable_follower_joints(timeout=timeout), "MIT exit settled feedback")
+                if not wait_for_joint_velocity_settled(
+                    lambda: (b.read_cached_osc_feedback() or {}).get("joint_velocity_rad_s") or [],
+                    timeout=deadline - time.monotonic(), threshold=.005,
+                    required_samples=int(b.motion_config.get("cpv_handoff_stable_samples", 3)), poll_interval=.04,
+                ):
+                    raise RuntimeError("MIT exit joints not settled")
                 if hold_error is not None:
                     raise RuntimeError(f"MIT exit hold frame unconfirmed: {hold_error}") from hold_error
                 b.robot.set_auto_set_motion_mode_enabled(self.auto_mode)

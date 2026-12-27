@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from motion.osc import OscRuntime, _OperationalSpaceServo
 from motion.osc_impedance import ImpedanceOutput
-from motion.osc_impedance_dynamics import GravityFeedforwardManager, NeroJointMapping
+from motion.osc_impedance_dynamics import GravityFeedforwardManager, GravityReadonlyProcess, NeroJointMapping
 from motion.osc_output import OutputSelection
 from nero_backend.osc_impedance import ImpedanceHardware
 from nero_backend.robot import NeroRobot
@@ -66,11 +66,11 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(command["q_des_rad"], Q)
         self.assertEqual(command["tau_ff_nm"], [0] * 7)
         self.assertEqual(command["gravity"]["gravity_state"], "FRESH")
-        self.assertEqual(command["gravity"]["gravity_scale"], 1.3)
+        self.assertEqual(command["gravity"]["gravity_scale"], 1.0)
         self.assertEqual(command["kp"], [3.5] * 7)
         self.assertEqual(command["kd"], [0.3] * 7)
 
-    def test_position_passes_through_but_mit_velocity_is_zero(self):
+    def test_mit_builder_leaves_velocity_to_the_sender(self):
         target = [0.101] * 7
         command = self.output.build(target, Q, .02, 2, 3)
         self.assertEqual(command["q_des_rad"], target)
@@ -133,6 +133,28 @@ class OutputTests(unittest.TestCase):
             output.close()
         self.assertFalse(output.worker.health()["process_alive"])
 
+    def test_agx_profile_and_base_direction_change_real_gravity_torque(self):
+        config = json.loads((ROOT / "config/osc_impedance.json").read_text(encoding="utf-8"))
+        q = CONFIG["shadow_initial_joints_rad"]
+        args = (ROOT / CONFIG["solver"]["python"], ROOT / "motion/osc_impedance_gravity_server.py",
+                ROOT / CONFIG["solver"]["urdf"], CONFIG["joint_conventions"], config["tool_profiles"])
+        tabletop = GravityReadonlyProcess(*args)
+        side = GravityReadonlyProcess(*args, gravity_direction=[0, -2, 0])
+        other_side = GravityReadonlyProcess(*args, gravity_direction=[0, 1, 0])
+        for worker in (tabletop, side, other_side):
+            self.addCleanup(worker.close)
+        def torque(worker, profile="agx_gripper"):
+            result = worker.compute(q, tool_profile=profile, sample_id=1)
+            self.assertTrue(result["ok"], result)
+            return result["tau_gravity_sdk_nm"]
+        down = torque(tabletop)
+        bare = torque(tabletop, "bare_flange")
+        self.assertGreater(max(abs(a - b) for a, b in zip(down, bare)), .1)
+        left, right = torque(side), torque(other_side)
+        self.assertGreater(abs(left[0]), .1)
+        for a, b in zip(left, right):
+            self.assertAlmostEqual(a, -b)
+
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
@@ -145,7 +167,42 @@ class SelectionTests(unittest.TestCase):
         self.servo.solver.close = Mock()
         self.runtime = object.__new__(OscRuntime)
         self.runtime._servo = self.servo
+        self.runtime._gravity_settings = None
+        self.runtime._impedance_config_path = Path(self.folder.name) / "osc_impedance.json"
+        self.runtime._impedance_config_path.write_bytes((ROOT / "config/osc_impedance.json").read_bytes())
         self.exit = Mock(return_value={"ok": True})
+
+    def test_gravity_settings_save_only_without_an_osc_session(self):
+        kwargs = {"handoff_lock": threading.RLock(), "guard": lambda: None}
+        result = self.runtime.configure_impedance_gravity([0, -2, 0], **kwargs)
+        self.assertEqual(result["base_gravity_m_s2"], [0, -9.81, 0])
+        self.assertEqual(result["tool_mass_kg"], .5)
+        self.assertEqual(self.runtime.output_status()["impedance"]["gravity_settings"], result)
+        self.servo.session = {"state": "ACTIVE"}
+        with self.assertRaises(PermissionError):
+            self.runtime.configure_impedance_gravity([0, 0, -1], **kwargs)
+        with self.assertRaises(ValueError):
+            self.runtime.configure_impedance_gravity([0, 0, 0], **kwargs)
+        stored = json.loads(self.runtime._impedance_config_path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["gravity_compensation"]["base_gravity_direction"], [0, -1, 0])
+
+    def test_mount_and_gains_persist_without_overwriting_each_other(self):
+        kwargs = {"handoff_lock": threading.RLock(), "guard": lambda: None}
+        self.assertEqual(self.runtime.configure_impedance_gravity([-1, 0, 0], **kwargs)["mount"], "side")
+        kp, kd = [3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7], [.25] * 7
+        self.assertEqual(self.runtime.configure_impedance_gains(kp, kd, **kwargs)["mount"], "side")
+        result = self.runtime.configure_impedance_gravity([0, 0, -1], **kwargs)
+        self.assertEqual((result["mount"], result["kp"], result["kd"]), ("table", kp, kd))
+        for invalid in ([500.01] * 7, [True] * 7, [3] * 6, [float("nan")] * 7):
+            with self.assertRaises(ValueError):
+                self.runtime.configure_impedance_gains(invalid, kd, **kwargs)
+        with self.assertRaises(ValueError):
+            self.runtime.configure_impedance_gains(kp, [5.01] * 7, **kwargs)
+        self.servo.session = {"state": "ACTIVE"}
+        with self.assertRaises(PermissionError):
+            self.runtime.configure_impedance_gains([1] * 7, [1] * 7, **kwargs)
+        stored = json.loads(self.runtime._impedance_config_path.read_text(encoding="utf-8"))
+        self.assertEqual((stored["kp"], stored["kd"]), (kp, kd))
 
     def test_default_and_atomic_persistence_without_motion(self):
         self.assertEqual(self.runtime.output_status()["output_mode"], "cpv")
@@ -244,7 +301,16 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(OutputSelection(Path(self.folder.name)).mode, "cpv")
 
     def test_default_cpv_does_not_load_impedance_runtime(self):
-        result = subprocess.run([sys.executable, "-c", "import sys; from motion.osc import OscRuntime; assert 'motion.osc_impedance' not in sys.modules; assert 'motion.osc_impedance_dynamics' not in sys.modules; assert 'pinocchio' not in sys.modules"], cwd=ROOT, capture_output=True, text=True)
+        code = """
+import json
+import sys
+from pathlib import Path
+from motion.osc import OscRuntime
+config = json.loads(Path('config/osc_impedance.json').read_text(encoding='utf-8-sig'))
+assert OscRuntime._gravity_public(config)['kp'] == config['kp']
+assert not {'motion.osc_impedance', 'motion.osc_impedance_dynamics', 'pinocchio'}.intersection(sys.modules)
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
@@ -266,6 +332,7 @@ class HardwareTests(unittest.TestCase):
             config={}, sdk_config={"firmware": "v120"}, motion_config={},
             _enable_all_with_retry=lambda **kw: (True, {}),
             _read_stable_follower_joints=lambda **kw: list(Q),
+            read_cached_osc_feedback=Mock(return_value={"joint_velocity_rad_s": [0.0] * 7}),
             arm_status_snapshot=lambda: {"revision": self.revision, "ctrl_mode": 1, "mode_feedback": self.mode_feedback})
         self.hardware = ImpedanceHardware(self.backend)
         self.output = ImpedanceOutput(ROOT, CONFIG, [-1] * 7, [1] * 7, worker=Worker())
@@ -407,10 +474,19 @@ class HardwareTests(unittest.TestCase):
 
     def test_non_mit_feedback_alone_does_not_prove_actual_stop(self):
         self.enter()
+        self.hardware.config["exit_timeout_s"] = .03
         self.backend.read_cached_osc_feedback = lambda: {"joint_velocity_rad_s": [.1] * 7}
         with self.assertRaisesRegex(RuntimeError, "not settled"):
             self.hardware.exit("HOLD")
         self.assertTrue(self.hardware.active)
+
+    def test_exit_waits_for_consecutive_settled_velocity_samples(self):
+        self.enter()
+        feedback = self.backend.read_cached_osc_feedback
+        feedback.side_effect = [{"joint_velocity_rad_s": [v] * 7} for v in (.04, .002, .006, .005, .003, 0)]
+        result = self.hardware.exit("HOLD")
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(feedback.call_count, 6)
 
     def test_queued_gravity_and_feedback_expiry_rejected(self):
         self.enter()
@@ -450,7 +526,7 @@ class MailboxTests(unittest.TestCase):
                 revision = owner.publish_cpv({"joint_target_rad": target, "joint_velocity_rad_s": [0] * 7,
                     "output_mode": mode, "impedance_command": reference_command(target),
                     "epoch": owner.epoch(), "max_joint_speed_rad_s": .01,
-                    "max_joint_acceleration_rad_s2": .01})["mailbox_revision"]
+                    "max_joint_acceleration_rad_s2": .01, "gate_ok": True})["mailbox_revision"]
                 result = owner.wait_cpv_result(revision, 1)
                 self.assertEqual(result["status"], "sent")
                 self.assertEqual(result["joint_target_rad"], target)
@@ -464,7 +540,7 @@ class MailboxTests(unittest.TestCase):
             command = {"joint_target_rad": Q, "joint_velocity_rad_s": [0] * 7,
                 "output_mode": "impedance", "impedance_command": reference_command(Q),
                 "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5,
-                "epoch": owner.epoch(), "target_generation": 1}
+                "epoch": owner.epoch(), "target_generation": 1, "gate_ok": True}
             revision = owner.publish_cpv(command)["mailbox_revision"]
             self.assertEqual(owner.wait_cpv_result(revision, 1)["status"], "sent")
             self.assertEqual(backend.send_impedance_command.call_args.args[0]["q_des_rad"], Q)
@@ -473,6 +549,21 @@ class MailboxTests(unittest.TestCase):
             revision = owner.publish_cpv(command)["mailbox_revision"]
             self.assertEqual(owner.wait_cpv_result(revision, 1)["status"], "revoked")
             self.assertEqual(backend.send_impedance_command.call_count, 1)
+        finally:
+            owner.close()
+
+    def test_impedance_obeys_same_rejected_gate_as_cpv(self):
+        backend = SimpleNamespace(send_cpv_position=Mock(), send_impedance_command=Mock())
+        owner = HardwareTxOwner(backend)
+        try:
+            revision = owner.publish_cpv({"joint_target_rad": Q, "output_mode": "impedance",
+                "impedance_command": reference_command(Q), "gate_ok": False})["mailbox_revision"]
+            result = owner.wait_cpv_result(revision, 1)
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("rejected by final safety gate", result["error"])
+            self.assertIsNone(owner.cpv_diagnostics()["impedance_reference"])
+            backend.send_impedance_command.assert_not_called()
+            backend.send_cpv_position.assert_not_called()
         finally:
             owner.close()
 
@@ -736,13 +827,16 @@ class ServoIntegrationTests(unittest.TestCase):
         self.assertEqual(command["joint_velocity_rad_s"], [0] * 7)
         self.assertEqual(command["impedance_command"]["dq_des_rad_s"], [0] * 7)
 
-    def test_hold_telemetry_error_is_recomputed_not_a_frozen_tracking_sample(self):
+    def test_hold_publishes_mit_even_if_telemetry_fk_would_time_out(self):
         self.servo.trajectory_state = "HOLD_READY"
         self.servo.execution_sample = {"target_tcp": cpv_tests.POSE, "position_error_m": .5}
-        self.servo.solver.fk = lambda q: {"position_m": [.101, .2, .3],
-            "rotation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}
+        self.servo.solver.fk = Mock(side_effect=TimeoutError("FK request timed out"))
         self.fixture.step()
-        self.assertAlmostEqual(self.servo.execution_sample["position_error_m"], .001)
+        self.servo.solver.fk.assert_not_called()
+        self.fixture.hardware.publish_servo_position.assert_called_once()
+        self.fixture.hardware.trigger_safety_fault.assert_not_called()
+        self.assertIsNone(self.servo.execution_sample["position_error_m"])
+        self.assertEqual(self.servo.execution_sample["measured_joint_state_rad"], Q)
 
     def test_reference_is_read_only_and_pink_solves_from_it_not_actual_position(self):
         reference = {"epoch": self.servo.motion_epoch, "action": "track",

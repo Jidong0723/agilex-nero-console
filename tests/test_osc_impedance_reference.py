@@ -152,7 +152,7 @@ class SenderReferenceTests(unittest.TestCase):
                     "joint_velocity_rad_s": [raw] * 7, "impedance_command": command,
                     "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 2,
                     "mailbox_revision": revision, "epoch": 0, "target_generation": revision,
-                    "published_monotonic_ns": time.monotonic_ns()})
+                    "published_monotonic_ns": time.monotonic_ns(), "gate_ok": True})
                 sent = backend.send_impedance_command.call_args.args[0]
                 state = owner.cpv_diagnostics()["impedance_reference"]
                 self.assertEqual(sent["q_des_rad"], state["position_rad"])
@@ -191,7 +191,7 @@ class SenderReferenceTests(unittest.TestCase):
                 revision = owner.publish_cpv({"output_mode": "impedance", "joint_target_rad": Q,
                     "joint_velocity_rad_s": [.5] * 7, "impedance_command": reference_command(Q),
                     "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5,
-                    "target_generation": 1})["mailbox_revision"]
+                    "target_generation": 1, "gate_ok": True})["mailbox_revision"]
                 result = owner.wait_cpv_result(revision, 1)
                 self.assertEqual(guards, [True, not interrupt])
                 self.assertEqual(result["status"], "failed" if interrupt else "sent")
@@ -209,12 +209,12 @@ class SenderReferenceTests(unittest.TestCase):
         try:
             revision = owner.publish_cpv({"output_mode": "impedance", "joint_target_rad": Q,
                 "joint_velocity_rad_s": [.5] * 7, "impedance_command": reference_command(Q),
-                "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5})["mailbox_revision"]
+                "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5, "gate_ok": True})["mailbox_revision"]
             self.assertEqual(owner.wait_cpv_result(revision, 1)["status"], "failed")
             self.assertIsNone(owner.cpv_diagnostics()["impedance_reference"])
             revision = owner.publish_cpv({"output_mode": "impedance", "joint_target_rad": Q,
                 "joint_velocity_rad_s": [.5] * 7, "impedance_command": reference_command(Q),
-                "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5})["mailbox_revision"]
+                "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5, "gate_ok": True})["mailbox_revision"]
             self.assertEqual(owner.wait_cpv_result(revision, 1)["status"], "failed")
             self.assertEqual(backend.send_impedance_command.call_count, 1)
             backend.send_cpv_position.assert_not_called()
@@ -232,7 +232,7 @@ class SenderReferenceTests(unittest.TestCase):
                     "joint_velocity_rad_s": [.5] * 7, "impedance_command": reference_command(Q),
                     "max_joint_speed_rad_s": 1, "max_joint_acceleration_rad_s2": 5,
                     "mailbox_revision": revision, "epoch": 0, "target_generation": 1,
-                    "published_monotonic_ns": 99})
+                    "published_monotonic_ns": 99, "gate_ok": True})
         state = owner.cpv_diagnostics()["impedance_reference"]
         self.assertAlmostEqual(state["position_rad"][0], .106)
         self.assertAlmostEqual(state["dt_s"], .02)

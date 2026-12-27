@@ -41,6 +41,7 @@ class WebInputAdapter:
         self.output_sequence = 0
         self.gesture = 0
         self.blocked_gesture = 0
+        self.blocked_reason: str | None = None
         self.axes = ZERO
         self.scale = 1.0
         self.received_ns = 0
@@ -64,6 +65,7 @@ class WebInputAdapter:
             self.context = {"execution_mode": session["execution_mode"], "output_mode": output_mode}
             self.pending_hold = None
             self.input_sequence = self.gesture = self.blocked_gesture = 0
+            self.blocked_reason = None
             self.output_sequence = int(session.get("sequence", 0))
             self.axes, self.pose, self.accepted_ns = ZERO, None, 0
             return self.binding
@@ -93,8 +95,9 @@ class WebInputAdapter:
             if sequence <= self.input_sequence or gesture < self.gesture:
                 return {"ok": True, "superseded": True}
             self.input_sequence = sequence
-            if axes != ZERO and (gesture <= self.blocked_gesture
-                                or time.perf_counter_ns() - received >= INTENT_TTL_NS):
+            if axes != ZERO and gesture <= self.blocked_gesture:
+                return {"ok": False, "reason": self.blocked_reason or "intent expired; release the joystick and move it again"}
+            if axes != ZERO and time.perf_counter_ns() - received >= INTENT_TTL_NS:
                 return {"ok": False, "reason": "intent expired; release the joystick and move it again"}
             if self.axes != ZERO and (gesture > self.gesture or received - self.received_ns >= INTENT_TTL_NS):
                 self._halt("web joystick gesture changed or expired")
@@ -114,6 +117,7 @@ class WebInputAdapter:
         self.blocked_gesture = max(self.blocked_gesture, self.gesture)
         self.axes, self.pose, self.accepted_ns = ZERO, None, 0
         if moving:
+            self.blocked_reason = reason
             self.pending_hold = reason
         self._flush_hold()
 

@@ -2,9 +2,39 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
+
+
+IMPEDANCE_GAIN_LIMITS = {"kp": 500, "kd": 5}
+
+
+def validate_impedance_gains(kp, kd) -> dict[str, list[float]]:
+    gains = {}
+    for name, values in (("kp", kp), ("kd", kd)):
+        if (not isinstance(values, (list, tuple)) or len(values) != 7
+                or any(type(value) not in (int, float) for value in values)):
+            raise ValueError(f"{name} must contain seven numeric gains")
+        maximum = IMPEDANCE_GAIN_LIMITS[name]
+        if any(not 0 <= value <= maximum for value in values):
+            raise ValueError(f"{name} gains must be between 0 and {maximum}")
+        gains[name] = [float(value) for value in values]
+    return gains
+
+
+def normalize_gravity_direction(value):
+    if (not isinstance(value, (tuple, list)) or len(value) != 3
+            or any(type(component) not in (int, float) for component in value)):
+        raise ValueError("base_gravity_direction must contain three numeric values")
+    try:
+        norm = math.hypot(*value)
+    except OverflowError as exc:
+        raise ValueError("base_gravity_direction must be nonzero and finite") from exc
+    if not math.isfinite(norm) or norm < 1e-9:
+        raise ValueError("base_gravity_direction must be nonzero and finite")
+    return [component / norm for component in value]
 
 
 class OutputSelection:

@@ -19,12 +19,14 @@ def main() -> int:
     parser.add_argument("--model-revision", default="official-nero-2dc30fca68cbf4e04d1d0bc15c123d026380ece7")
     parser.add_argument("--joint-conventions-json", default="[]")
     parser.add_argument("--tool-profiles-json", default="{}")
+    parser.add_argument("--gravity-direction-json", default="[0,0,-1]")
     args = parser.parse_args()
     model = GravityModel(
         Path(args.urdf),
         conventions=json.loads(args.joint_conventions_json),
         tool_profiles=json.loads(args.tool_profiles_json),
         model_revision=args.model_revision,
+        gravity_direction=json.loads(args.gravity_direction_json),
     )
     sys.stdout.write(json.dumps({"ready": True, "nq": 7, "nv": 7}) + "\n")
     sys.stdout.flush()

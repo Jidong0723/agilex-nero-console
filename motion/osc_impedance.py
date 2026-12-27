@@ -1,6 +1,6 @@
 """Optional OSC output adapter. Pink and all trajectory gates remain upstream.
 
-The LX tracking gains, bare-flange gravity (no gripper mass), and torque
+The LX tracking gains, tool-aware gravity and torque
 shaping are retained; final reference position and velocity are paired.
 There is no separate control thread:
 commands go through the existing epoch-guarded, latest-only CAN mailbox.
@@ -14,22 +14,25 @@ from pathlib import Path
 from motion.osc_impedance_dynamics import (
     GravityFeedforwardManager, GravityProcessWorkerClient, GravityReadonlyProcess, _vector,
 )
+from motion.osc_output import normalize_gravity_direction, validate_impedance_gains
 
 
 class ImpedanceOutput:
     def __init__(self, root: Path, osc_config: dict, lower: list, upper: list, *, worker=None) -> None:
         self.config = json.loads((root / "config" / "osc_impedance.json").read_text(encoding="utf-8-sig"))
         self.gravity_config = self.config["gravity_compensation"]
+        self.tool_profile = self.gravity_config.get("tool_profile", "bare_flange")
+        self.gravity_direction = normalize_gravity_direction(self.gravity_config.get("base_gravity_direction", [0, 0, -1]))
         self.lower, self.upper = list(lower), list(upper)
         self.config["joint_limits"] = {"lower_rad": self.lower, "upper_rad": self.upper}
-        self.kp, self.kd = _vector(self.config["kp"], "kp"), _vector(self.config["kd"], "kd")
-        if any(not 0 <= x <= 500 for x in self.kp) or any(not 0 <= x <= 5 for x in self.kd):
-            raise ValueError("invalid impedance gains")
+        gains = validate_impedance_gains(self.config["kp"], self.config["kd"])
+        self.kp, self.kd = gains["kp"], gains["kd"]
         solver = osc_config["solver"]
         self.worker = worker or GravityProcessWorkerClient(GravityReadonlyProcess(
             root / solver["python"], root / "motion" / "osc_impedance_gravity_server.py",
             root / solver["urdf"], osc_config.get("joint_conventions"),
-            {"bare_flange": {"mass_kg": 0, "enabled": True, "validated": True}},
+            self.config.get("tool_profiles"),
+            gravity_direction=self.gravity_direction,
         ))
         self.manager = GravityFeedforwardManager(self.gravity_config)
         self.last_command = None
@@ -42,7 +45,7 @@ class ImpedanceOutput:
         return self.entry(q)
 
     def entry(self, q: list) -> dict:
-        self.worker.request_gravity(q, 0, "bare_flange")
+        self.worker.request_gravity(q, 0, self.tool_profile)
         deadline = time.monotonic() + float(self.config["preheat_timeout_s"])
         try:
             while time.monotonic() < deadline:
@@ -62,7 +65,7 @@ class ImpedanceOutput:
         q_des, q_actual = _vector(q_des, "q_des"), _vector(q_actual, "q_actual")
         if any(not lo <= q <= hi for q, lo, hi in zip(q_des, self.lower, self.upper)):
             raise ValueError("MIT target outside OSC limits")
-        self.worker.request_gravity(q_actual, sample_id, "bare_flange")
+        self.worker.request_gravity(q_actual, sample_id, self.tool_profile)
         result = self.worker.latest_result()
         ff = self.manager.compute(q_actual, gravity_result=result, dt_s=dt,
             enabled=True, arm_token=True, scale_override=self.scale,
@@ -87,7 +90,7 @@ class ImpedanceOutput:
     def diagnostics(self) -> dict:
         return {"loaded": True, "gravity_worker": self.worker.health(),
             "command": self.last_command, "error": self.last_error,
-            "tool_assumption": "bare flange; gripper and payload mass ignored"}
+            "tool_profile": self.tool_profile, "base_gravity_direction": list(self.gravity_direction)}
 
     def close(self) -> None:
         self.worker.close()

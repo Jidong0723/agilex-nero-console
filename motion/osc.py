@@ -1153,6 +1153,17 @@ class _OperationalSpaceServo:
     def _current_tcp_pose(self, joints: list[float]) -> dict[str, list[float]]:
         return pose_from_tcp(self.solver.fk(joints))
 
+    def _publish_joint_reference(self, session, epoch, position, velocity, *, gate_ok, **fields):
+        return self.hardware.publish_servo_position({
+            **fields,
+            "joint_target_rad": position,
+            "joint_velocity_rad_s": velocity,
+            "published_monotonic_ns": time.monotonic_ns(),
+            "max_joint_speed_rad_s": float(self.limits.get("joint_speed_rad_s", DEFAULT_JOINT_SPEED_RAD_S)),
+            "max_joint_acceleration_rad_s2": max(float(value) for value in self.supervisor.limit_data["acceleration_rad_s2"]),
+            "gate_ok": gate_ok,
+        }, str(session.get("session_id")), epoch)
+
     def impedance_hold_command(self) -> dict:
         """Terminal MIT anchor, built on the sole sender during mode handoff."""
         with self.lock:
@@ -1326,7 +1337,8 @@ class _OperationalSpaceServo:
         self.command = None
         self.target_generation += 1
         if self.impedance_output and session.get("execution_mode") != "shadow":
-            self.hardware.revoke_servo_targets(self.motion_epoch, self.target_generation, reason)
+            self.hardware.revoke_servo_targets(
+                self.motion_epoch, self.target_generation, reason, interrupt_inflight=False)
         self._target_pose = None
         with self._target_mailbox_lock:
             self._target_mailbox = None
@@ -1672,7 +1684,7 @@ class _OperationalSpaceServo:
                     "robot_commands_sent": False, "session_id": session.get("session_id")}
 
     def request_hardware_hold(self, reason: str = "OSC hardware input HOLD requested") -> dict[str, Any]:
-        """Brake for a PICO deadman release without ending its OSC session."""
+        """Brake for an input release without ending its OSC session."""
         with self.lock:
             session = dict(self.session or {})
             if not self._session_active() or session.get("execution_mode") != "hardware":
@@ -1682,7 +1694,9 @@ class _OperationalSpaceServo:
             self._target_pose = None
             revoke = getattr(self.hardware, "revoke_servo_targets", None)
             if callable(revoke):
-                revoke(self.motion_epoch, self.target_generation, reason)
+                # Discard queued tracking targets. The sender finishes any MIT
+                # batch already on CAN before accepting the brake reference.
+                revoke(self.motion_epoch, self.target_generation, reason, interrupt_inflight=False)
             self.trajectory_state = "BRAKING"
             self.trajectory_brake_reason = reason
             self._set_result(True, reason, robot_commands_sent=False)
@@ -2152,6 +2166,9 @@ class _OperationalSpaceServo:
                         self._publish_fast_input_state_locked()
                     state = self.trajectory_state; epoch = self.motion_epoch
                     if self.impedance_output and state == "HOLD_READY" and not hard_stale and max(abs(v) for v in qd) > float(self.config["solver"].get("hold_velocity_epsilon_rad_s", .005)):
+                        # The measured arm moved after settling. This is a
+                        # fresh brake, not cleanup of an already settled HOLD.
+                        self.trajectory_state = "BRAKING"
                         self._invalidate_motion("MIT hold measured joints moving")
                         state = self.trajectory_state
                 # HOLD_READY is a frozen state until a fresh absolute OSC target arrives.
@@ -2173,38 +2190,25 @@ class _OperationalSpaceServo:
                             feedback_monotonic_ns=(feedback or {}).get("monotonic_ns"))
                         mit.update(reference_action="hold", reference_velocity_rad_s=[0.0] * 7,
                             target_generation=self.target_generation, feedback_velocity_rad_s=list(qd))
-                        # Held telemetry must describe fresh measurements, not
-                        # the final RUNNING sample or the frozen reference.
-                        held_pose = None
-                        if callable(getattr(self.solver, "fk", None)):
-                            held_pose = self._current_tcp_pose(measured_q)
+                        # HOLD only needs joint feedback and gravity. An FK
+                        # round trip here can stall the MIT command stream.
                         with self.lock:
-                            held_errors = {}
-                            last_target = (self.execution_sample or {}).get("target_tcp")
-                            if held_pose and last_target:
-                                held_errors = {"position_error_m": math.dist(held_pose["position_m"], last_target["position_m"]),
-                                    "orientation_error_rad": 2 * math.acos(min(1.0, abs(sum(a * b for a, b in zip(
-                                        held_pose["orientation_xyzw"], last_target["orientation_xyzw"])))))}
                             self.execution_sample = {**(self.execution_sample or {}),
-                                **held_errors,
                                 "sample_monotonic_ns": time.monotonic_ns(),
                                 "measured_joint_state_rad": list(measured_q),
                                 "measured_joint_velocity_rad_s": list(qd),
-                                "measured_tcp_pose": held_pose,
+                                "measured_tcp_pose": None,
+                                "position_error_m": None,
+                                "orientation_error_rad": None,
                                 "motor_feedback": (feedback or {}).get("motor_feedback"),
                                 "arm_status_feedback": (feedback or {}).get("arm_status_feedback"),
                                 "feedback_age_s": feedback_age}
                         if shadow:
                             self.shadow_plant.dispatch(hold_q, time.monotonic())
                         elif self.hardware.servo_can_write(str(session.get("session_id")), epoch):
-                            self.hardware.publish_servo_position({
-                                "joint_target_rad": hold_q, "joint_velocity_rad_s": [0.0] * 7,
-                                "output_mode": "impedance", "impedance_command": mit,
-                                "target_generation": self.target_generation,
-                                "control_sample_id": self.control_sample_id,
-                                "max_joint_speed_rad_s": float(self.limits.get("joint_speed_rad_s", DEFAULT_JOINT_SPEED_RAD_S)),
-                                "max_joint_acceleration_rad_s2": max(self.supervisor.limit_data["acceleration_rad_s2"]),
-                            }, str(session.get("session_id")), epoch)
+                            self._publish_joint_reference(session, epoch, hold_q, [0.0] * 7, gate_ok=True,
+                                output_mode="impedance", impedance_command=mit,
+                                target_generation=self.target_generation, control_sample_id=self.control_sample_id)
                     with self.lock:
                         self._timing = {
                             "actual_dt_s": actual_dt,
@@ -2230,7 +2234,8 @@ class _OperationalSpaceServo:
                     # latest coherent execution sample is exactly the pose
                     # associated with q; fall back to a harmless identity
                     # target only before the first running sample.
-                    target_pose = dict((self.execution_sample or {}).get("measured_tcp_pose") or {
+                    sample = self.execution_sample or {}
+                    target_pose = dict(sample.get("measured_tcp_pose") or sample.get("estimated_tcp_pose") or {
                         "position_m": [0.0, 0.0, 0.0],
                         "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
                     })
@@ -2436,19 +2441,10 @@ class _OperationalSpaceServo:
                     self._set_result(True, result_reason, robot_commands_sent=False, solver=pink if pink and pink.get("ok") else None, supervisor=supervisor_report, gate_reason=gate_reason, gate_limited=gate_limited, final_joint_target_rad=list(position_target), final_joint_velocity_rad_s=list(final_velocity))
                     batch = None
                 else:
-                    publication = self.hardware.publish_servo_position({
-                        **output_fields,
-                        "control_sample_id": sample_id,
-                        "target_generation": target_generation,
-                        "sequence": int((command or {}).get("sequence", session.get("sequence", 0))),
-                        "joint_target_rad": list(position_target),
-                        "joint_velocity_rad_s": list(final_velocity),
-                        "published_monotonic_ns": time.monotonic_ns(),
-                        "max_joint_speed_rad_s": float(self.limits.get("joint_speed_rad_s", DEFAULT_JOINT_SPEED_RAD_S)),
-                        "max_joint_acceleration_rad_s2": max(float(value) for value in data["acceleration_rad_s2"]),
-                        "gate_ok": gate_ok,
-                        "gate_limited": gate_limited,
-                    }, str(session.get("session_id")), epoch)
+                    publication = self._publish_joint_reference(
+                        session, epoch, list(position_target), list(final_velocity), gate_ok=gate_ok,
+                        control_sample_id=sample_id, target_generation=target_generation, gate_limited=gate_limited,
+                        sequence=int((command or {}).get("sequence", session.get("sequence", 0))), **output_fields)
                     self.pico_trace_logger.append({"record_type": "osc_cpv_published", "monotonic_ns": time.monotonic_ns(), "control_sample_id": sample_id, "motion_epoch": epoch, "target_generation": target_generation, "gate_ok": gate_ok, "gate_limited": gate_limited, "gate_reason": gate_reason, "mailbox_revision": publication.get("mailbox_revision") if isinstance(publication, dict) else None})
                     with self.lock:
                         self.output_count += 1
@@ -2502,7 +2498,8 @@ class _OperationalSpaceServo:
                     transport = self.hardware.servo_transport_diagnostics() if not shadow else {}
                     last_dispatched = transport.get("last_result") if isinstance(transport, dict) else None
                     if isinstance(last_dispatched, dict) and last_dispatched.get("status") == "failed":
-                        raise RuntimeError(f"CPV mailbox send failed: {last_dispatched.get('error', 'unknown error')}")
+                        output_name = "MIT" if self.impedance_output else "CPV"
+                        raise RuntimeError(f"{output_name} mailbox send failed: {last_dispatched.get('error', 'unknown error')}")
                     if isinstance(last_dispatched, dict) and last_dispatched.get("status") == "sent":
                         sent_revision = int(last_dispatched.get("mailbox_revision", 0))
                         with self.lock:
@@ -2599,6 +2596,49 @@ class OscRuntime:
     def __init__(self, hardware: OscHardwarePort, rx: _OscRxPort, project_root: Path, config: dict[str, Any]) -> None:
         self._receiver = _OscFeedbackReceiver(rx, float((config.get("runtime") or {}).get("control_hz", 50)))
         self._servo = _OperationalSpaceServo(hardware, project_root, config, self._receiver)
+        self._impedance_config_path = project_root / "config" / "osc_impedance.json"
+        self._gravity_settings = None
+
+    @staticmethod
+    def _gravity_public(config: dict) -> dict:
+        from motion.osc_output import normalize_gravity_direction, validate_impedance_gains
+        gravity = config["gravity_compensation"]
+        direction = normalize_gravity_direction(gravity.get("base_gravity_direction", [0, 0, -1]))
+        mount = {(0, 0, -1): "table", (-1, 0, 0): "side"}.get(tuple(direction), "custom")
+        tool = gravity.get("tool_profile", "bare_flange")
+        return {"base_gravity_direction": direction, "base_gravity_m_s2": [9.81 * x for x in direction],
+                "mount": mount, **validate_impedance_gains(config["kp"], config["kd"]),
+                "tool_profile": tool, "tool_mass_kg": (config.get("tool_profiles") or {}).get(tool, {}).get("mass_kg", 0.0)}
+
+    def configure_impedance_gravity(self, direction, *, handoff_lock, guard) -> dict:
+        from motion.osc_output import normalize_gravity_direction
+        direction = normalize_gravity_direction(direction)
+        return self._save_impedance_settings({}, direction=direction, handoff_lock=handoff_lock, guard=guard)
+
+    def configure_impedance_gains(self, kp, kd, *, handoff_lock, guard) -> dict:
+        from motion.osc_output import validate_impedance_gains
+        gains = validate_impedance_gains(kp, kd)
+        return self._save_impedance_settings(gains, direction=None, handoff_lock=handoff_lock, guard=guard)
+
+    def _save_impedance_settings(self, gains, *, direction, handoff_lock, guard) -> dict:
+        servo = self._servo
+        with servo._session_transition_lock, handoff_lock:
+            guard()
+            with servo.lock:
+                if servo.session or servo.impedance_output is not None:
+                    raise PermissionError("End the OSC session before changing impedance settings")
+            path = self._impedance_config_path
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
+            config.update(gains)
+            if direction is not None:
+                config["gravity_compensation"]["base_gravity_direction"] = direction
+            settings = self._gravity_public(config)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(path)
+            with servo.lock:
+                self._gravity_settings = settings
+            return dict(settings)
 
     def start(self) -> None: self._receiver.start()
 
@@ -2626,6 +2666,12 @@ class OscRuntime:
     def output_status(self) -> dict[str, Any]:
         servo = self._servo
         with servo.lock:
+            if self._gravity_settings is None:
+                try:
+                    self._gravity_settings = self._gravity_public(json.loads(
+                        self._impedance_config_path.read_text(encoding="utf-8-sig")))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    self._gravity_settings = {"error": str(exc)}
             state = servo.trajectory_state if servo.session else "IDLE"
             reason = None
             if servo.session and servo.session.get("state") != "ACTIVE":
@@ -2639,7 +2685,8 @@ class OscRuntime:
                 "output_switch": {"allowed": reason is None, "reason": reason,
                     "execution_mode": (servo.session or {}).get("execution_mode", servo.last_execution_mode),
                     "selection_error": servo.output_selection.error},
-                "impedance": servo.impedance_output.diagnostics() if servo.impedance_output else {"loaded": False}}
+                "impedance": {**(servo.impedance_output.diagnostics() if servo.impedance_output else {"loaded": False}),
+                              "gravity_settings": dict(self._gravity_settings)}}
 
     def select_output_mode(self, mode: str, client_id: str, stop_hardware, *, handoff_lock=None, switch_guard=None) -> dict[str, Any]:
         from motion.osc_output import OutputSelection
