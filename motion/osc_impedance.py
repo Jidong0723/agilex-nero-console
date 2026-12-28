@@ -8,6 +8,7 @@ commands go through the existing epoch-guarded, latest-only CAN mailbox.
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -17,10 +18,25 @@ from motion.osc_impedance_dynamics import (
 from motion.osc_output import normalize_gravity_direction, validate_impedance_gains
 
 
+def validate_impedance_position(q, lower, upper, *, label="MIT target"):
+    violations = [
+        f"J{i} {math.degrees(position):.3f}°，允许 [{math.degrees(lo):.3f}°, {math.degrees(hi):.3f}°]"
+        for i, (position, lo, hi) in enumerate(zip(q, lower, upper), 1) if not lo <= position <= hi
+    ]
+    if violations:
+        raise ValueError(f"{label} outside OSC joint limits: " + "；".join(violations))
+
+
 class ImpedanceOutput:
-    def __init__(self, root: Path, osc_config: dict, lower: list, upper: list, *, worker=None) -> None:
+    def __init__(self, root: Path, osc_config: dict, lower: list, upper: list, *, worker=None,
+                 gravity_balance: bool | str = False) -> None:
         self.config = json.loads((root / "config" / "osc_impedance.json").read_text(encoding="utf-8-sig"))
+        self.gravity_balance = gravity_balance
+        if gravity_balance is True:
+            self.config.update(kp=[0.3] * 7, kd=[0.4] * 7)
         self.gravity_config = self.config["gravity_compensation"]
+        if gravity_balance:
+            self.gravity_config.update(gravity_scale=1.0, alpha_target_max=1.0)
         self.tool_profile = self.gravity_config.get("tool_profile", "bare_flange")
         self.gravity_direction = normalize_gravity_direction(self.gravity_config.get("base_gravity_direction", [0, 0, -1]))
         self.lower, self.upper = list(lower), list(upper)
@@ -53,23 +69,25 @@ class ImpedanceOutput:
                 if (result and result.get("ok")
                         and (time.monotonic_ns() - result["computed_monotonic_ns"]) / 1e9 < 0.06
                         and max(abs(a - b) for a, b in zip(q, result["q_actual_rad"])) < 0.02):
-                    # LX hardware starts with dt=0: fresh model, zero slewed torque.
-                    return self.build(q, q, 0.0, 0, 0)
+                    return self.build(q, q, 0.0, 0, 0, balance_entry=self.gravity_balance)
                 time.sleep(0.005)
             raise RuntimeError(f"gravity preheat timed out: {self.worker.latest_result()}")
         except Exception:
             self.close()
             raise
 
-    def build(self, q_des: list, q_actual: list, dt: float, sample_id: int, epoch: int, *, feedback_monotonic_ns=None) -> dict:
+    def build(self, q_des: list, q_actual: list, dt: float, sample_id: int, epoch: int, *,
+              feedback_monotonic_ns=None, balance_entry: bool = False) -> dict:
         q_des, q_actual = _vector(q_des, "q_des"), _vector(q_actual, "q_actual")
-        if any(not lo <= q <= hi for q, lo, hi in zip(q_des, self.lower, self.upper)):
-            raise ValueError("MIT target outside OSC limits")
+        validate_impedance_position(q_des, self.lower, self.upper)
         self.worker.request_gravity(q_actual, sample_id, self.tool_profile)
         result = self.worker.latest_result()
         ff = self.manager.compute(q_actual, gravity_result=result, dt_s=dt,
             enabled=True, arm_token=True, scale_override=self.scale,
-            allow_hold_last_valid=bool(self.gravity_config["allow_hold_last_valid"]))
+            allow_hold_last_valid=not balance_entry and bool(self.gravity_config["allow_hold_last_valid"]),
+            initialize_at_target=balance_entry)
+        if balance_entry and (ff.state != "FRESH" or ff.limit_reason):
+            raise RuntimeError(f"Gravity balance first frame requires fresh, unclipped support: {ff.limit_reason}")
         if ff.state == "INVALID":
             self.last_error = f"invalid impedance gravity: {ff.limit_reason}"
             raise RuntimeError(self.last_error)
@@ -90,7 +108,8 @@ class ImpedanceOutput:
     def diagnostics(self) -> dict:
         return {"loaded": True, "gravity_worker": self.worker.health(),
             "command": self.last_command, "error": self.last_error,
-            "tool_profile": self.tool_profile, "base_gravity_direction": list(self.gravity_direction)}
+            "tool_profile": self.tool_profile, "base_gravity_direction": list(self.gravity_direction),
+            "gravity_balance": self.gravity_balance, "kp": self.kp, "kd": self.kd}
 
     def close(self) -> None:
         self.worker.close()

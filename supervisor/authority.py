@@ -274,6 +274,11 @@ class HardwareTxOwner:
                 "stop_generation_barriers": dict(self._cpv_stop_generation_barrier),
             }
 
+    def sent_mit_history(self) -> list[dict[str, Any]]:
+        """Read bounded, completed MIT batches without issuing SDK traffic."""
+        with self._cpv_lock:
+            return [result for result in self._cpv_results.values() if "mit_capture" in result]
+
     def _trim_cpv_results(self) -> None:
         if len(self._cpv_results) <= 256:
             return
@@ -587,6 +592,7 @@ class HardwareTxOwner:
                 result = self.backend.send_cpv_position(values)
             if isinstance(result, dict) and result.get("ok") is False:
                 raise RuntimeError(f"servo batch unsuccessful: {result}")
+            finished_perf_ns = time.perf_counter_ns()
             finished_ns = time.monotonic_ns()
             result = dict(result or {})
             result.update({"status": "sent", "mailbox_revision": revision,
@@ -611,6 +617,22 @@ class HardwareTxOwner:
                 self._impedance_reference.commit(reference_candidate)
                 result["impedance_reference"] = self._impedance_reference.snapshot()
                 result["torque_diagnostics"] = command["torque_diagnostics"]
+                result["mit_capture"] = {
+                    "sent_perf_ns": finished_perf_ns, "motion_epoch": int(entry["epoch"]),
+                    "mailbox_revision": revision, "control_sample_id": entry.get("control_sample_id"),
+                    "target_generation": entry.get("target_generation"),
+                    "reference_action": reference_candidate["action"],
+                    "q_des_rad": list(values), "v_des_rad_s": list(velocity),
+                    "kp": command.get("kp"), "kd": command.get("kd"),
+                    "tau_ff_nm": command.get("tau_ff_nm"),
+                    "feedback_q_rad": command.get("feedback_q_rad"),
+                    "feedback_velocity_rad_s": command.get("feedback_velocity_rad_s"),
+                    "feedback_monotonic_ns": command.get("feedback_monotonic_ns"),
+                    "gravity_model_tau_nm": command.get("gravity_model_tau_nm"),
+                    "gravity": command.get("gravity"),
+                    "gravity_computed_monotonic_ns": command.get("gravity_computed_monotonic_ns"),
+                    "torque_estimate_at_command_nm": command["torque_diagnostics"],
+                }
             with self._cpv_result_changed:
                 self._cpv_sent_count += 1; self._cpv_last_dispatched_revision = revision
                 self._cpv_last_target = list(values); self._cpv_last_velocity = list(velocity); self._cpv_last_finished_ns = finished_ns

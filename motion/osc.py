@@ -1002,6 +1002,8 @@ class _OperationalSpaceServo:
         self.output_selection = OutputSelection(project_root)
         self.impedance_output = None
         self.limits, self.runtime = config.get("limits", {}), config.get("runtime", {})
+        self.workspace_override = None
+        self.workspace_settings_error = None
         self._validate_tuning_config()
         from motion.osc_tuning import OscTuning
         self.tuning = OscTuning(config, project_root / "config" / "osc.json")
@@ -1083,6 +1085,7 @@ class _OperationalSpaceServo:
         solver = self.config.get("solver", {})
         limits = self.limits
         ranges = {
+            "mit_hold_motion_threshold_rad_s": (0.005, 0.3, solver.get("mit_hold_motion_threshold_rad_s", 0.005)),
             "posture_cost": (1e-4, 1e-2, solver.get("posture_cost", 0.001)),
             "frame_gain": (0.3, 0.8, solver.get("frame_gain", 0.5)),
             "frame_lm_damping": (0.1, 5.0, solver.get("frame_lm_damping", 1.0)),
@@ -1178,17 +1181,20 @@ class _OperationalSpaceServo:
             command["feedback_velocity_rad_s"] = qd
             return command
 
-    def _pose_in_workspace(self, pose: dict[str, list[float]]) -> bool:
-        position = pose["position_m"]
+    def _default_workspace(self) -> dict:
         lower = _finite_vector(self.limits.get("workspace_min_m", [-0.45, -0.45, -0.01]), 3, "workspace_min_m")
         upper = _finite_vector(self.limits.get("workspace_max_m", [0.45, 0.60, 0.70]), 3, "workspace_max_m")
-        for index, (item, low, high) in enumerate(zip(position, lower, upper)):
-            if not low <= item <= high:
-                return False
-        min_tcp_z = float(self.limits.get("min_tcp_z_m", lower[2]))
-        if position[2] < min_tcp_z:
-            return False
-        return True
+        lower[2] = max(lower[2], float(self.limits.get("min_tcp_z_m", lower[2])))
+        return {"min_xyz_m": lower, "max_xyz_m": upper, "min_tcp_z_m": lower[2]}
+
+    def _active_workspace(self) -> dict:
+        workspace = self.workspace_override or self._default_workspace()
+        return {**workspace, "error": self.workspace_settings_error} if self.workspace_settings_error else workspace
+
+    def _pose_in_workspace(self, pose: dict[str, list[float]]) -> bool:
+        workspace = self._active_workspace()
+        return len(pose["position_m"]) == 3 and all(lo <= position <= hi for position, lo, hi in
+                   zip(pose["position_m"], workspace["min_xyz_m"], workspace["max_xyz_m"]))
 
     def _publish_fast_input_state_locked(self) -> None:
         """Publish the immutable admission snapshot for the fast mailbox.
@@ -1203,6 +1209,7 @@ class _OperationalSpaceServo:
                 "session_id": session.get("session_id"),
                 "client_id": session.get("client_id"),
                 "session_state": session.get("state", "IDLE"),
+                "gravity_balance": session.get("gravity_balance", False),
                 "trajectory_state": self.trajectory_state if session else "IDLE",
                 "sequence": int(session.get("sequence", 0)),
             }
@@ -1230,6 +1237,8 @@ class _OperationalSpaceServo:
             state = dict(self._fast_input_state)
             if state.get("session_state") != "ACTIVE":
                 return {"accepted": False, "reason": "OSC session is not active"}
+            if state.get("gravity_balance"):
+                return {"accepted": False, "reason": "Gravity balance holds a fixed reference"}
             if str(client_id) != str(state.get("client_id")):
                 return {"accepted": False, "reason": "OSC command rejected: session belongs to another client"}
             if str(session_id) != str(state.get("session_id")):
@@ -1382,17 +1391,25 @@ class _OperationalSpaceServo:
         self,
         client_id: str = "anonymous",
         execution_mode: str = "shadow",
+        *,
+        gravity_balance: bool | str = False,
     ) -> dict[str, Any]:
         execution_mode = str(execution_mode).strip().lower()
         if execution_mode not in {"shadow", "hardware"}:
             raise ValueError("execution_mode must be shadow or hardware")
         client_id = str(client_id).strip() or "anonymous"
         with self._session_transition_lock:
+            if self.workspace_settings_error:
+                raise PermissionError(f"工作空间配置无效：{self.workspace_settings_error}")
             session_id = uuid.uuid4().hex
             with self.lock:
                 active = self._session_active()
                 active_client = str((self.session or {}).get("client_id", "anonymous"))
                 heartbeat_age = (time.monotonic_ns() - self._heartbeat_monotonic_ns) / 1e9 if self._heartbeat_monotonic_ns else float("inf")
+                if gravity_balance and (self.session or execution_mode != "hardware" or self.output_selection.mode != "impedance"):
+                    raise PermissionError("Gravity balance requires idle hardware with impedance selected")
+                if active and (self.session or {}).get("gravity_balance"):
+                    raise PermissionError("A gravity balance trial owns the OSC session")
             if active and heartbeat_age > float(self.config.get("session_timeout_s", 5.0)):
                 self.stop_session("OSC session heartbeat expired")
                 active = False
@@ -1418,11 +1435,23 @@ class _OperationalSpaceServo:
                 self.solver.close()
                 self.solver.start()
                 if self.output_selection.mode == "impedance":
-                    from motion.osc_impedance import ImpedanceOutput
+                    from motion.osc_impedance import ImpedanceOutput, validate_impedance_position
+                    if execution_mode == "hardware":
+                        entry_sample = self._wait_for_feedback()
+                        entry_q = list(entry_sample["joints"])
+                        if gravity_balance and (
+                                max(abs(v) for v in entry_sample["velocities"]) > .005
+                                or (gravity_balance != "hand_guide"
+                                    and not self._pose_in_workspace(self._current_tcp_pose(entry_q)))):
+                            raise PermissionError("Gravity balance requires a settled arm inside the workspace")
+                    else:
+                        entry_q = _finite_vector(self.config.get("shadow_initial_joints_rad", [0.0] * 7),
+                                                 7, "shadow_initial_joints_rad")
+                    validate_impedance_position(entry_q, authority["effective_lower_rad"],
+                                                authority["effective_upper_rad"], label="MIT start position")
                     self.impedance_output = ImpedanceOutput(self.root, self.config,
-                        authority["effective_lower_rad"], authority["effective_upper_rad"])
-                    entry_q = (list(self._wait_for_feedback()["joints"]) if execution_mode != "shadow"
-                        else _finite_vector(self.config.get("shadow_initial_joints_rad", [0.0] * 7), 7, "shadow_initial_joints_rad"))
+                        authority["effective_lower_rad"], authority["effective_upper_rad"],
+                        gravity_balance=gravity_balance)
                     self.impedance_output.start(entry_q)
                 if execution_mode != "shadow":
                     feedback_revision = self._feedback_receiver.revision()
@@ -1502,6 +1531,7 @@ class _OperationalSpaceServo:
                 self.motion_epoch = int(hardware_authority["control_epoch"]) if execution_mode != "shadow" else self.motion_epoch
                 self.solver.discard_before_epoch(self.motion_epoch)
                 self.session = {"state": "ACTIVE", "session_id": session_id, "client_id": client_id, "execution_mode": execution_mode, "started_at": time.time(), "sequence": 0, "last_input_age_s": None, "motion_epoch": self.motion_epoch}
+                self.session["gravity_balance"] = gravity_balance
                 self.last_execution_mode = execution_mode
                 self.command = None
                 self.target_generation += 1
@@ -1535,9 +1565,10 @@ class _OperationalSpaceServo:
                     "solver_latency_s": 0.0,
                     "dispatch_interval_s": period,
                 }
-                self._accepting_targets = True
+                self._accepting_targets = not gravity_balance
                 self._heartbeat_monotonic_ns = time.monotonic_ns()
-                self.trajectory_state, self.trajectory_brake_reason, self.feedback_sync_pending = "HOLD_READY", None, True
+                self.trajectory_state = "GRAVITY_GUIDE" if gravity_balance == "hand_guide" else "HOLD_READY"
+                self.trajectory_brake_reason, self.feedback_sync_pending = None, True
                 self._publish_fast_input_state_locked()
                 self.needs_resync = True
                 self.stop_event.clear()
@@ -1560,6 +1591,8 @@ class _OperationalSpaceServo:
             active = self._session_active()
             shadow_session = (self.session or {}).get("execution_mode") == "shadow"
             if active:
+                if self.trajectory_state == "GRAVITY_GUIDE":
+                    self.trajectory_state = "HOLD_READY"
                 self._invalidate_motion(reason)
         deadline = time.monotonic() + 1.5
         while active and time.monotonic() < deadline:
@@ -1929,7 +1962,7 @@ class _OperationalSpaceServo:
         with self.lock:
             debug_fn = getattr(self.solver, "debug_status", None)
             debug = debug_fn() if callable(debug_fn) else {}
-            return {"state_sequence": self.state_sequence, "session": self._session_view(), "command": dict(self.command) if self.command else None, "target_generation": self.target_generation, "last_error": self.last_error, "last_result": dict(self.last_result), "last_output": dict(self.last_output), "execution_sample": dict(self.execution_sample) if self.execution_sample else None, "arrival": {"reached": self._arrival_reached, "stable_since_monotonic_ns": self._arrival_since_monotonic_ns or None, "target_generation": self.target_generation}, "solver": {"running": bool(self.solver.process and self.solver.process.poll() is None), "python": str(self.solver.python), "tcp_verified": True, "debug": debug}, "workspace": {"min_xyz_m": list(self.limits.get("workspace_min_m", [-0.45, -0.15, -0.02])), "max_xyz_m": list(self.limits.get("workspace_max_m", [0.45, 0.60, 0.70])), "min_tcp_z_m": float(self.limits.get("min_tcp_z_m", -0.02))}, "diagnostics": {"trajectory_state": self.trajectory_state, "trajectory_brake_reason": self.trajectory_brake_reason, "motion_epoch": self.motion_epoch, "needs_resync": self.needs_resync, "last_sent_velocity_rad_s": list(self.last_sent_velocity), "trajectory": dict(self.trajectory) if self.trajectory else None, "state_estimator": dict(self._estimator_snapshot), "shadow_transport": self.shadow_plant.diagnostics() if self.shadow_plant else {"enabled": False}, "cpv_parameters": dict(self._cpv_parameters), "limit_authority": dict(self.authority.effective) if self.authority.effective else None, "supervisor": dict(self.supervisor.limit_data) if self.supervisor.limit_data else None, "timing": dict(self._timing), "cycle_trace": self._trace_public(), "loop_count": self.loop_count, "output_count": self.output_count, "cpv_dispatch_count": self.cpv_send_count, "recent_cpv_batches": list(self._batch_history)[-10:]}}
+            return {"state_sequence": self.state_sequence, "session": self._session_view(), "command": dict(self.command) if self.command else None, "target_generation": self.target_generation, "last_error": self.last_error, "last_result": dict(self.last_result), "last_output": dict(self.last_output), "execution_sample": dict(self.execution_sample) if self.execution_sample else None, "arrival": {"reached": self._arrival_reached, "stable_since_monotonic_ns": self._arrival_since_monotonic_ns or None, "target_generation": self.target_generation}, "solver": {"running": bool(self.solver.process and self.solver.process.poll() is None), "python": str(self.solver.python), "tcp_verified": True, "debug": debug}, "workspace": self._active_workspace(), "diagnostics": {"trajectory_state": self.trajectory_state, "trajectory_brake_reason": self.trajectory_brake_reason, "motion_epoch": self.motion_epoch, "needs_resync": self.needs_resync, "last_sent_velocity_rad_s": list(self.last_sent_velocity), "trajectory": dict(self.trajectory) if self.trajectory else None, "state_estimator": dict(self._estimator_snapshot), "shadow_transport": self.shadow_plant.diagnostics() if self.shadow_plant else {"enabled": False}, "cpv_parameters": dict(self._cpv_parameters), "limit_authority": dict(self.authority.effective) if self.authority.effective else None, "supervisor": dict(self.supervisor.limit_data) if self.supervisor.limit_data else None, "timing": dict(self._timing), "cycle_trace": self._trace_public(), "loop_count": self.loop_count, "output_count": self.output_count, "cpv_dispatch_count": self.cpv_send_count, "recent_cpv_batches": list(self._batch_history)[-10:]}}
 
     def fast_status(self) -> dict[str, Any]:
         with self.lock:
@@ -1979,6 +2012,8 @@ class _OperationalSpaceServo:
         measured (or shadow) state.
         """
         session = self.session or {}
+        if session.get("gravity_balance"):
+            return False, "Gravity balance holds a fixed reference"
         if self.trajectory_state != "HOLD_READY":
             return False, f"trajectory is {self.trajectory_state}"
         if not self._session_active():
@@ -2016,6 +2051,10 @@ class _OperationalSpaceServo:
 
     def _loop(self) -> None:
         hz = float(self.runtime.get("control_hz", 50)); period = 1.0 / hz
+        solver_config = self.config.get("solver", {})
+        mit_hold_motion_threshold = float(solver_config.get(
+            "mit_hold_motion_threshold_rad_s", solver_config.get("hold_velocity_epsilon_rad_s", 0.005)
+        ))
         # perf_counter has sub-millisecond resolution on Windows, unlike the
         # coarse scheduler-facing monotonic clock on this host.
         clock = time.perf_counter
@@ -2165,14 +2204,14 @@ class _OperationalSpaceServo:
                         self._accepting_targets = False
                         self._publish_fast_input_state_locked()
                     state = self.trajectory_state; epoch = self.motion_epoch
-                    if self.impedance_output and state == "HOLD_READY" and not hard_stale and max(abs(v) for v in qd) > float(self.config["solver"].get("hold_velocity_epsilon_rad_s", .005)):
+                    if self.impedance_output and not session.get("gravity_balance") and state == "HOLD_READY" and not hard_stale and max(abs(v) for v in qd) > mit_hold_motion_threshold:
                         # The measured arm moved after settling. This is a
                         # fresh brake, not cleanup of an already settled HOLD.
                         self.trajectory_state = "BRAKING"
                         self._invalidate_motion("MIT hold measured joints moving")
                         state = self.trajectory_state
                 # HOLD_READY is a frozen state until a fresh absolute OSC target arrives.
-                if state == "HOLD_READY":
+                if state in {"HOLD_READY", "GRAVITY_GUIDE"}:
                     translation_filter = None
                     smoothing_reference = None
                     if self.impedance_output:
@@ -2185,11 +2224,14 @@ class _OperationalSpaceServo:
                             if dispatch.get("status") == "failed":
                                 self._fault_zero(f"MIT hold dispatch failed: {dispatch}", shadow)
                                 continue
-                        hold_q = list((self.trajectory or {}).get("position_rad") or measured_q)
+                        guide = state == "GRAVITY_GUIDE"
+                        hold_q = list(measured_q if guide else (self.trajectory or {}).get("position_rad") or measured_q)
                         mit = self.impedance_output.build(hold_q, measured_q, actual_dt, self.control_sample_id, epoch,
                             feedback_monotonic_ns=(feedback or {}).get("monotonic_ns"))
-                        mit.update(reference_action="hold", reference_velocity_rad_s=[0.0] * 7,
+                        mit.update(reference_action="hand_guide" if guide else "hold", reference_velocity_rad_s=[0.0] * 7,
                             target_generation=self.target_generation, feedback_velocity_rad_s=list(qd))
+                        if session.get("gravity_balance") and not guide:
+                            mit["hold_anchor_rad"] = hold_q
                         # HOLD only needs joint feedback and gravity. An FK
                         # round trip here can stall the MIT command stream.
                         with self.lock:
@@ -2225,6 +2267,8 @@ class _OperationalSpaceServo:
                         "HOLD_READY; feedback temporarily stale; waiting for fresh target"
                         if hard_stale else "HOLD_READY; waiting for fresh target"
                     )
+                    if state == "GRAVITY_GUIDE":
+                        reason = "GRAVITY_GUIDE; following measured joints"
                     self._set_result(False, reason, robot_commands_sent=False)
                     continue
                 target_pose = dict((command or {}).get("target_pose") or self._target_pose or {})
@@ -2310,6 +2354,11 @@ class _OperationalSpaceServo:
                         measured_tcp = None
                     if measured_tcp is None and shadow:
                         measured_tcp = estimated_tcp
+                    if (state == "RUNNING" and self.workspace_override is not None
+                            and measured_tcp is not None and not self._pose_in_workspace(measured_tcp)):
+                        with self.lock:
+                            self._invalidate_motion("Measured TCP crossed the configured workspace")
+                        continue
                     solver_finished_ns = int(pink.get("solver_finished_monotonic_ns") or time.monotonic_ns())
                     with self.lock:
                         self.execution_sample = {
@@ -2598,6 +2647,42 @@ class OscRuntime:
         self._servo = _OperationalSpaceServo(hardware, project_root, config, self._receiver)
         self._impedance_config_path = project_root / "config" / "osc_impedance.json"
         self._gravity_settings = None
+        self._load_mount_settings()
+
+    def _load_mount_settings(self) -> None:
+        try:
+            config = json.loads(self._impedance_config_path.read_text(encoding="utf-8-sig"))
+            settings = self._gravity_public(config)
+            self._gravity_settings = settings
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._gravity_settings = {"error": str(exc)}
+            return
+        try:
+            self._servo.workspace_override = self._workspace_for_mount(config, settings["mount"])
+        except (ValueError, KeyError, TypeError) as exc:
+            self._servo.workspace_settings_error = str(exc)
+
+    def _workspace_for_mount(self, config: dict, mount: str) -> dict | None:
+        if mount not in {"side", "table"}:
+            return None
+        profiles = config.get("workspace_by_mount") or {}
+        if not isinstance(profiles, dict):
+            raise ValueError("workspace_by_mount must be an object")
+        profile = profiles.get(mount)
+        if profile is None:
+            return None
+        if not isinstance(profile, dict):
+            raise ValueError("Workspace profile must be an object")
+        return self._validate_workspace_corners(profile["min_xyz_m"], profile["max_xyz_m"])
+
+    def _validate_workspace_corners(self, point_a, point_b) -> dict:
+        a = _finite_vector(point_a, 3, "workspace point A")
+        b = _finite_vector(point_b, 3, "workspace point B")
+        lower, upper = [min(x, y) for x, y in zip(a, b)], [max(x, y) for x, y in zip(a, b)]
+        for axis, lo, hi in zip("XYZ", lower, upper):
+            if lo >= hi:
+                raise ValueError(f"{axis} 轴的两个坐标必须不同")
+        return {"min_xyz_m": lower, "max_xyz_m": upper, "min_tcp_z_m": lower[2]}
 
     @staticmethod
     def _gravity_public(config: dict) -> dict:
@@ -2620,7 +2705,14 @@ class OscRuntime:
         gains = validate_impedance_gains(kp, kd)
         return self._save_impedance_settings(gains, direction=None, handoff_lock=handoff_lock, guard=guard)
 
-    def _save_impedance_settings(self, gains, *, direction, handoff_lock, guard) -> dict:
+    def configure_workspace(self, mount, point_a, point_b, *, handoff_lock, guard) -> dict:
+        if mount not in {"side", "table"}:
+            raise ValueError("请选择桌面或侧面安装")
+        workspace = self._validate_workspace_corners(point_a, point_b)
+        return self._save_impedance_settings({}, direction=None, handoff_lock=handoff_lock,
+                                             guard=guard, workspace_update=(mount, workspace))
+
+    def _save_impedance_settings(self, gains, *, direction, handoff_lock, guard, workspace_update=None) -> dict:
         servo = self._servo
         with servo._session_transition_lock, handoff_lock:
             guard()
@@ -2633,11 +2725,20 @@ class OscRuntime:
             if direction is not None:
                 config["gravity_compensation"]["base_gravity_direction"] = direction
             settings = self._gravity_public(config)
+            if workspace_update is not None:
+                mount, workspace = workspace_update
+                if mount != settings["mount"]:
+                    raise PermissionError("安装方式已改变，请刷新后重新保存")
+                config.setdefault("workspace_by_mount", {})[mount] = workspace
+            workspace = self._workspace_for_mount(config, settings["mount"])
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             temporary.replace(path)
             with servo.lock:
                 self._gravity_settings = settings
+                servo.workspace_override = workspace
+                servo.workspace_settings_error = None
+                servo._bump_state()
             return dict(settings)
 
     def start(self) -> None: self._receiver.start()
@@ -2726,7 +2827,10 @@ class OscRuntime:
     def target_pose(self) -> dict[str, list[float]] | None: return self._servo._public_target_pose()
     def accepting_targets(self) -> bool: return self._servo._is_accepting_targets()
     def kinematics(self) -> dict[str, Any]: return self._servo.kinematics()
-    def start_session(self, *, client_id: str, execution_mode: str) -> dict[str, Any]: return self._servo.start_session(client_id, execution_mode)
+    def start_session(self, *, client_id: str, execution_mode: str, gravity_balance: bool | str = False) -> dict[str, Any]:
+        if gravity_balance:
+            return self._servo.start_session(client_id, execution_mode, gravity_balance=gravity_balance)
+        return self._servo.start_session(client_id, execution_mode)
     def stop_session(self, reason: str) -> dict[str, Any]: return self._servo.stop_session(reason)
     def heartbeat(self, client_id: str, session_id: str) -> dict[str, Any]: return self._servo.heartbeat(client_id, session_id)
     def heartbeat_expired(self) -> bool: return self._servo.heartbeat_expired()

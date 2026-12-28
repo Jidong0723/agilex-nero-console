@@ -80,7 +80,7 @@ class ImpedanceHardware:
         feedback_ns = time.monotonic_ns()
         q = self.vector(q, "MIT measured entry position")
         command = entry_factory(q)
-        command["feedback_monotonic_ns"] = min(feedback_ns, int(command.get("feedback_monotonic_ns") or feedback_ns))
+        command.setdefault("feedback_monotonic_ns", feedback_ns)
         values = self.validate(command)
         measured = self.vector(command.get("feedback_q_rad"), "MIT first-frame measured feedback")
         if max(abs(a - c) for a, c in zip(q, measured)) > 0.02:

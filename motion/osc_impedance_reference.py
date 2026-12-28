@@ -26,7 +26,7 @@ class ImpedanceReference(JointReference):
         desired = vector(velocity, "reference velocity")
         state = self.snapshot()
         action = command.get("reference_action", "track")
-        if action not in {"track", "hold"}:
+        if action not in {"track", "hold", "hand_guide"}:
             raise ValueError("invalid MIT reference action")
         token = (int(epoch), int(generation), action)
         reset = (state is None or state["epoch"] != epoch
@@ -35,8 +35,13 @@ class ImpedanceReference(JointReference):
         dt = 0.0 if reset else (started_perf_ns - state["started_perf_ns"]) / 1e9
         if not reset and not 0 < dt <= .2:
             raise RuntimeError(f"invalid MIT control interval: {dt}")
-        if reset or action == "hold":
+        if action == "hand_guide":
+            q = measured
+            v = [0.0] * 7
+        elif reset or action == "hold":
             q = measured if reset else state["position_rad"]
+            if action == "hold" and command.get("hold_anchor_rad") is not None:
+                q = vector(command["hold_anchor_rad"], "fixed hold anchor")
             v = [0.0] * 7
         else:
             v = shape_joint_velocity(desired, state["velocity_rad_s"],

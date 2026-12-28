@@ -1304,6 +1304,9 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         try:
+            if parsed.path == "/api/diagnostics/gravity-balance" and self.client_address[0] == "127.0.0.1":
+                trial_id = parse_qs(parsed.query).get("trial_id", [""])[0]
+                return self._json_ok(self.broker.gravity_balance_diagnostic_status(trial_id))
             if parsed.path == "/api/status":
                 return self._json_ok(self.broker.status())
             if parsed.path.startswith("/api/actions/"):
@@ -1373,6 +1376,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 return self._json_accepted(self.broker.submit_action_job(body))
             if self.path == "/api/diagnostics/cpv-replay" and self.client_address[0] == "127.0.0.1":
                 return self._json_ok(self.broker.cpv_replay_diagnostic(str(body.get("token", ""))))
+            if self.path == "/api/diagnostics/gravity-balance" and self.client_address[0] == "127.0.0.1":
+                return self._json_accepted(self.broker.start_gravity_balance_diagnostic(body))
             if self.path == "/api/osc/session/start":
                 web = self.runtime.require_adapters().web
                 source = str(body.get("input_source", "external"))
@@ -1393,6 +1398,9 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                     str(body.get("mode", "")), str(body.get("client_id", ""))))
             if self.path == "/api/osc/base-gravity":
                 return self._json_ok(self.broker.osc_set_base_gravity(body.get("direction")))
+            if self.path == "/api/osc/workspace":
+                return self._json_ok(self.broker.osc_set_workspace(
+                    body.get("mount"), body.get("point_a_m"), body.get("point_b_m")))
             if self.path == "/api/osc/impedance-gains":
                 return self._json_ok(self.broker.osc_set_impedance_gains(body.get("kp"), body.get("kd")))
             if self.path == "/api/osc/command":

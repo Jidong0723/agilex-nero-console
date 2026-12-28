@@ -101,6 +101,22 @@
         </form>
         <p id="impedance-settings-result" class="result" role="status"></p>
       </section>
+      <section class="osc-tuning-maintenance" aria-label="TCP 工作空间">
+        <h3>TCP 工作空间</h3>
+        <p id="workspace-mount">等待安装方式</p>
+        <p>输入基座坐标系中的两个对角点。结束遥操并进入无故障的 HOLD 后，可保存到当前安装方式。</p>
+        <form id="workspace-form">
+          <div class="osc-tuning-scroll"><table class="osc-tuning-table">
+            <thead><tr><th>对角点</th><th>X（m）</th><th>Y（m）</th><th>Z（m）</th></tr></thead>
+            <tbody>
+              <tr><th>A</th><td><input id="workspace-a-x" type="number" step="any" required aria-label="点 A 的 X 坐标"></td><td><input id="workspace-a-y" type="number" step="any" required aria-label="点 A 的 Y 坐标"></td><td><input id="workspace-a-z" type="number" step="any" required aria-label="点 A 的 Z 坐标"></td></tr>
+              <tr><th>B</th><td><input id="workspace-b-x" type="number" step="any" required aria-label="点 B 的 X 坐标"></td><td><input id="workspace-b-y" type="number" step="any" required aria-label="点 B 的 Y 坐标"></td><td><input id="workspace-b-z" type="number" step="any" required aria-label="点 B 的 Z 坐标"></td></tr>
+            </tbody>
+          </table></div>
+          <button id="workspace-save" class="button" type="submit" disabled>保存工作空间</button>
+        </form>
+        <p id="workspace-result" class="result" role="status"></p>
+      </section>
       <section class="osc-tuning-maintenance" aria-label="OSC 软件控制参数">
         <h3>OSC 软件控制参数</h3>
         <p>整组应用后从下一控制周期生效。运行中调参会影响跟踪响应；硬件 CPV 参数在上方单独设置。</p>
@@ -116,6 +132,6 @@
   <script src="inference_help.js?v=20261012-connection-v3"></script>
   <script src="inference_panel.js?v=20261012-connection-v3"></script>
   <script src="inference_startup.js?v=20261011-startup-v1"></script>
-  <script src="app.js?v=feedback-orbit-v2"></script>
+  <script src="app.js?v=workspace-mount-orbit-v1"></script>
 </body>
 </html>

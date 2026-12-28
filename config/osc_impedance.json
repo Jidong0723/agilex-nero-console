@@ -2,22 +2,22 @@
   "schema_version": 1,
   "source": "LX MIT tracking with AgileX AGX gripper gravity model",
   "kp": [
-    3.5,
-    3.5,
-    3.5,
-    3.5,
-    3.5,
-    3.5,
-    3.5
+    3.0,
+    3.0,
+    3.0,
+    3.0,
+    3.0,
+    3.0,
+    3.0
   ],
   "kd": [
-    0.3,
-    0.3,
-    0.3,
-    0.3,
-    0.3,
-    0.3,
-    0.3
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5
   ],
   "enter_timeout_s": 1.0,
   "exit_timeout_s": 1.0,
@@ -79,6 +79,21 @@
         1.234842e-06,
         0.000381665152
       ]
+    }
+  },
+  "workspace_by_mount": {
+    "side": {
+      "min_xyz_m": [
+        -0.8,
+        -1.0,
+        0.0
+      ],
+      "max_xyz_m": [
+        0.8,
+        0.6,
+        0.6
+      ],
+      "min_tcp_z_m": 0.0
     }
   }
 }

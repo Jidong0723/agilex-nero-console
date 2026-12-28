@@ -142,7 +142,8 @@ class SenderReferenceTests(unittest.TestCase):
             (.01, "track", True), (-.1, "track", False),
             (.1, "hold", False), (.1, "track", False)]
         with patch("supervisor.authority.time.perf_counter_ns",
-                side_effect=[1_000_000_000 + i * 20_000_000 for i in range(len(proposals))]):
+                side_effect=[1_000_000_000 + i * 20_000_000 + offset
+                             for i in range(len(proposals)) for offset in (0, 100_000)]):
             previous = None
             for revision, (raw, action, gated) in enumerate(proposals, 1):
                 command = reference_command(Q)
@@ -154,6 +155,10 @@ class SenderReferenceTests(unittest.TestCase):
                     "mailbox_revision": revision, "epoch": 0, "target_generation": revision,
                     "published_monotonic_ns": time.monotonic_ns(), "gate_ok": True})
                 sent = backend.send_impedance_command.call_args.args[0]
+                captured = owner.sent_mit_history()[-1]["mit_capture"]
+                self.assertEqual(captured["q_des_rad"], sent["q_des_rad"])
+                self.assertEqual(captured["v_des_rad_s"], sent["dq_des_rad_s"])
+                self.assertEqual(captured["sent_perf_ns"], 1_000_100_000 + (revision - 1) * 20_000_000)
                 state = owner.cpv_diagnostics()["impedance_reference"]
                 self.assertEqual(sent["q_des_rad"], state["position_rad"])
                 self.assertEqual(sent["dq_des_rad_s"], state["velocity_rad_s"])
@@ -225,7 +230,8 @@ class SenderReferenceTests(unittest.TestCase):
         backend = SimpleNamespace(send_impedance_command=Mock(return_value={"ok": True}))
         owner = HardwareTxOwner(backend)
         owner.close()
-        with patch("supervisor.authority.time.perf_counter_ns", side_effect=[1_000_000_000, 1_020_000_000, 1_040_000_000]), \
+        clock = [start + offset for start in (1_000_000_000, 1_020_000_000, 1_040_000_000) for offset in (0, 100_000)]
+        with patch("supervisor.authority.time.perf_counter_ns", side_effect=clock), \
                 patch("supervisor.authority.time.monotonic_ns", return_value=99):
             for revision in range(1, 4):
                 owner._dispatch_cpv({"output_mode": "impedance", "joint_target_rad": Q,
@@ -275,7 +281,8 @@ class SimplePlantTests(unittest.TestCase):
             self.assertAlmostEqual(q - prior, v * .02)
         # One substep, zero physical/FF mismatch and initial measured velocity:
         # nonzero desired velocity contributes the kd * dq_d term.
-        expected = (3.5 * .002 + .3 * .1) / .25 * .002
+        kp, kd = plant.command["kp"][0], plant.command["kd"][0]
+        expected = (kp * .002 + kd * .1) / .25 * .002
         self.assertAlmostEqual(plant.qd[0], expected)
 
     def test_static_friction_allows_equilibrium_without_fault(self):

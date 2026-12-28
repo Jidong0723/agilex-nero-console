@@ -391,6 +391,12 @@ class TcpVlaDatasetRecorder:
             "robot_stream": {"manifest": "raw/robot_states.jsonl", "joint_order": [f"joint{i}" for i in range(1, 8)],
                              "joint_unit": "rad", "velocity_unit": "rad/s", "tcp_frame": "robot_base",
                              "feedback_age": "SDK freshness converted from monotonic_ns to perf_counter_ns at collection start"},
+            "mit_telemetry": {
+                "clock": "perf_counter_ns",
+                "motor_feedback": "SDK readback, one entry per joint; current in A, SDK torque in N*m, per-motor freshness in monotonic_ns",
+                "mit_command": "latest fully sent batch in the same epoch, at or before feedback observation and at most 100 ms old",
+                "semantics": "SDK motor readback and host-side MIT torque estimate",
+            },
             "osc_input_stream": {"manifest": "raw/osc_inputs.jsonl", "clock": "perf_counter_ns",
                                  "tcp_semantics": "absolute_pose_robot_base",
                                  "position_unit": "m", "orientation": "quaternion_xyzw",
@@ -528,7 +534,8 @@ class TcpVlaDatasetRecorder:
             identifiers = {key: sample.get(key) for key in ("control_sample_id", "target_generation", "motion_epoch")}
             extras = {key: sample.get(key) for key in ("sdk_fresh_monotonic_ns", "sdk_joint_timestamp", "joint_feedback_hz", "alignment_error_s", "latest_feedback_age_s",
                                                      "gripper_observed_monotonic_ns", "gripper_feedback_source", "gripper_feedback_error",
-                                                     "measured_tcp_source")}
+                                                     "measured_tcp_source", "motor_feedback",
+                                                     "arm_status_feedback", "mit_command")}
         else:
             osc = self.osc.state() or {}
             execution, transport = osc.get("execution") or {}, osc.get("transport") or {}

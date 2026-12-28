@@ -236,6 +236,7 @@ class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
                     broker._osc = SimpleNamespace(status=lambda: {
                         "execution_sample": {"measured_tcp_pose": None},
                         "output_mode": output,
+                        "diagnostics": {"motion_epoch": 2},
                         "session": {"state": "ACTIVE", "input_source": source},
                     })
                     broker._transport_owner = SimpleNamespace(backend=SimpleNamespace(
@@ -247,13 +248,20 @@ class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
                     def samples(start_ns, values):
                         return broker._decorate_osc_sensor_samples([
                             {"revision": revision, "alignment_monotonic_ns": start_ns,
-                             "joints": [value] * 7, "velocities": [0.] * 7}
+                             "joints": [value] * 7, "velocities": [0.] * 7,
+                             "motor_feedback": [{"current_a": value, "torque_nm": value * 2}] * 7}
                             for revision, value in values
                         ])
 
                     def drain(revision, wait_s=0.0, max_items=128):
                         if revision == 100:
-                            return samples(time.perf_counter_ns(), [(101, .12), (102, .16)])
+                            stamp = time.perf_counter_ns()
+                            broker._transport_owner.sent_mit_history = lambda: [
+                                {"mit_capture": {"sent_perf_ns": stamp - 10, "motion_epoch": 2, "mailbox_revision": 40}},
+                                {"mit_capture": {"sent_perf_ns": stamp - 5, "motion_epoch": 1, "mailbox_revision": 41}},
+                                {"mit_capture": {"sent_perf_ns": stamp + 5, "motion_epoch": 2, "mailbox_revision": 42}},
+                            ]
+                            return samples(stamp, [(101, .12), (102, .16)])
                         time.sleep(.005)
                         return []
 
@@ -272,6 +280,9 @@ class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
                     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
                     self.assertEqual([row["measured_tcp_pose"]["position_m"][0] for row in rows], [.12, .16])
                     self.assertTrue(all(row["measured_tcp_source"] == "sdk_fk_from_sample_joints" for row in rows))
+                    self.assertEqual([row["motor_feedback"][0]["torque_nm"] for row in rows], [.24, .32])
+                    revisions = [(row["mit_command"] or {}).get("mailbox_revision") for row in rows]
+                    self.assertEqual(revisions, [40, 40] if output == "impedance" else [None, None])
 
     def test_start_rejects_incomplete_hardware_feedback_before_creating_episode(self):
         class IncompleteOsc:

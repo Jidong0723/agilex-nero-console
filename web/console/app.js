@@ -962,6 +962,9 @@
   const impedanceGainKeys = ["kp", "kd"];
   let impedanceSettingsSaving = false;
   const editedImpedanceGains = new Set();
+  const workspaceAxes = ["x", "y", "z"];
+  let workspaceDraftMount = null;
+  let workspaceEdited = false;
 
   function renderImpedanceSettings() {
     const display = $("gravity-settings");
@@ -993,18 +996,42 @@
       input.disabled = !canSave || !gainsAvailable;
     }
     $("impedance-gains-save").disabled = !canSave || !gainsAvailable;
+    const workspace = state.osc?.workspace;
+    const mount = settings?.mount;
+    const workspaceReady = ["side", "table"].includes(mount) && workspace?.min_xyz_m?.length === 3
+      && workspace?.max_xyz_m?.length === 3;
+    if (mount !== workspaceDraftMount) {
+      workspaceDraftMount = mount;
+      workspaceEdited = false;
+    }
+    if ($("workspace-mount")) {
+      $("workspace-mount").textContent = mountLabels[mount] || "请选择安装方式";
+      for (const [point, coordinates] of [["a", workspace?.min_xyz_m], ["b", workspace?.max_xyz_m]]) {
+        workspaceAxes.forEach((axis, index) => {
+          const input = $(`workspace-${point}-${axis}`);
+          if (!workspaceEdited) input.value = workspaceReady ? coordinates[index] : "";
+          input.disabled = !canSave || !workspaceReady;
+        });
+      }
+      $("workspace-save").disabled = !canSave || !workspaceReady;
+    }
   }
 
   async function saveImpedanceSettings(path, payload) {
     if (impedanceSettingsSaving) return;
     impedanceSettingsSaving = true;
     renderImpedanceSettings();
-    const message = $("impedance-settings-result");
+    const savingWorkspace = path === "/api/osc/workspace";
+    const message = $(savingWorkspace ? "workspace-result" : "impedance-settings-result");
     try {
       const result = await api(path, "POST", payload);
-      if (state.osc?.impedance) state.osc.impedance.gravity_settings = result.gravity_settings;
+      if (result.state) updateOscState(result.state);
+      else if (state.osc?.impedance && result.gravity_settings) state.osc.impedance.gravity_settings = result.gravity_settings;
       if (payload.kp) editedImpedanceGains.clear();
-      message.textContent = "已保存。下次开启阻抗时生效。";
+      if (savingWorkspace) workspaceEdited = false;
+      message.textContent = savingWorkspace ? "已保存到当前安装方式，围栏已更新。"
+        : payload.direction ? "已切换安装方式，并载入对应的工作空间。" : "已保存。下次开启阻抗时生效。";
+      if (result.state) drawWorkspace(state.osc);
     } catch (error) {
       message.textContent = `保存失败：${error.message}`;
     } finally {
@@ -1132,6 +1159,10 @@
   const defaultWorkspaceView = { yaw: -.78, pitch: .60 };
   const workspaceView = { ...defaultWorkspaceView };
   const axisColors = ["#ff817a", "#59d9a2", "#78bdf0"];
+  // Align the camera's vertical with the base axis opposing gravity.
+  function workspaceViewCoordinates([x, y, z], side) {
+    return side ? [-z, y, x] : [x, y, z];
+  }
   function drawWorkspace(osc) {
     if (!ctx || !canvas) return;
     const { width, height } = canvas;
@@ -1145,18 +1176,23 @@
     const target = osc?.command?.target_tcp;
     const links = (shadow ? simulated.link_positions_m : hardware.link_positions_m) || [];
     const workspace = osc?.workspace || {};
+    const side = osc?.impedance?.gravity_settings?.mount === "side";
     const min = workspace.min_xyz_m || [-.45, -.15, 0];
     const max = workspace.max_xyz_m || [.45, .60, .70];
     const floor = workspace.min_tcp_z_m ?? min[2];
-    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - floor, .1);
+    const viewMin = [Math.min(min[0], 0), Math.min(min[1], 0), Math.min(floor, 0)];
+    const viewMax = max.map(value => Math.max(value, 0));
+    const [centerX, centerY, centerZ] = viewMin.map((value, index) => value / 2 + viewMax[index] / 2);
+    const span = Math.max(...viewMin.map((value, index) => viewMax[index] - value), .1);
     const distance = span * 2.6;
     const focal = Math.min(width, height) * 1.75;
     const cy = Math.cos(workspaceView.yaw), sy = Math.sin(workspaceView.yaw);
     const cp = Math.cos(workspaceView.pitch), sp = Math.sin(workspaceView.pitch);
-    const project = ([x, y, z]) => {
+    const project = ([worldX, worldY, worldZ]) => {
+      const [x, y, elevation] = workspaceViewCoordinates(
+        [worldX - centerX, worldY - centerY, worldZ - centerZ], side);
       const horizontal = cy * x + sy * y;
       const away = -sy * x + cy * y;
-      const elevation = z - floor - .23 * span;
       const depth = distance + cp * away - sp * elevation;
       const scale = focal / Math.max(depth, .25 * distance);
       return { x: width / 2 + scale * horizontal, y: height * .50 - scale * (sp * away + cp * elevation), depth, scale };
@@ -1178,17 +1214,18 @@
       ctx.restore();
     };
 
-    const ground = [[min[0], min[1], floor], [max[0], min[1], floor], [max[0], max[1], floor], [min[0], max[1], floor]].map(project);
+    const groundPoint = (u, v) => side
+      ? [min[0], min[1] + (max[1] - min[1]) * u, floor + (max[2] - floor) * v]
+      : [min[0] + (max[0] - min[0]) * u, min[1] + (max[1] - min[1]) * v, floor];
+    const ground = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => project(groundPoint(u, v)));
     ctx.beginPath();
     ground.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
     ctx.closePath(); ctx.fillStyle = "#132327"; ctx.fill();
     for (let i = 0; i <= 8; i++) {
-      const x = min[0] + (max[0] - min[0]) * i / 8;
-      const y = min[1] + (max[1] - min[1]) * i / 8;
-      line(project([x, min[1], floor]), project([x, max[1], floor]), "#365257");
-      line(project([min[0], y, floor]), project([max[0], y, floor]), "#365257");
+      line(project(groundPoint(i / 8, 0)), project(groundPoint(i / 8, 1)), "#365257");
+      line(project(groundPoint(0, i / 8)), project(groundPoint(1, i / 8)), "#365257");
     }
-    const origin = [0, 0, floor];
+    const origin = [0, 0, 0];
     for (let i = 0; i < 3; i++) {
       const end = origin.map((v, j) => v + (i === j ? .11 : 0));
       line(project(origin), project(end), axisColors[i], 2);
@@ -1197,6 +1234,22 @@
 
     const points = links.map(p => validPoint(p) ? project(p) : null);
     const objects = [];
+    if (validPoint(workspace.min_xyz_m) && validPoint(workspace.max_xyz_m)) {
+      const top = max[2];
+      const box = [floor, top].flatMap(z => [
+        [min[0], min[1], z], [max[0], min[1], z], [max[0], max[1], z], [min[0], max[1], z],
+      ]).map(project);
+      const faces = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+      for (const indices of faces) {
+        const face = indices.map(i => box[i]);
+        objects.push({ depth: face.reduce((sum, point) => sum + point.depth, 0) / 4, draw: () => {
+          ctx.save(); ctx.beginPath(); ctx.moveTo(face[0].x, face[0].y);
+          face.slice(1).forEach(point => ctx.lineTo(point.x, point.y));
+          ctx.closePath(); ctx.fillStyle = "rgba(83, 194, 222, .075)"; ctx.fill();
+          ctx.strokeStyle = "rgba(110, 216, 238, .65)"; ctx.lineWidth = 1.2; ctx.stroke(); ctx.restore();
+        } });
+      }
+    }
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1], b = points[i];
       if (!a || !b) continue;
@@ -1802,6 +1855,15 @@
   }
   $("gravity-table").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [0, 0, -1] });
   $("gravity-side").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [-1, 0, 0] });
+  $("workspace-form")?.addEventListener("input", () => { workspaceEdited = true; });
+  $("workspace-form")?.addEventListener("submit", event => {
+    event.preventDefault();
+    if ($("workspace-save").disabled) return;
+    const point = name => workspaceAxes.map(axis => $(`workspace-${name}-${axis}`).valueAsNumber);
+    void saveImpedanceSettings("/api/osc/workspace", {
+      mount: workspaceDraftMount, point_a_m: point("a"), point_b_m: point("b"),
+    });
+  });
   $("impedance-gains-form").onsubmit = (event) => {
     event.preventDefault();
     if ($("impedance-gains-save").disabled) return;

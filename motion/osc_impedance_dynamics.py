@@ -221,7 +221,7 @@ class GravityFeedforwardManager:
 
     def compute(self, q_actual_rad: Any, *, gravity_result: dict[str, Any] | None, dt_s: float,
                 enabled: bool, arm_token: bool = False, scale_override: float | None = None,
-                allow_hold_last_valid: bool = False) -> GravityFeedforward:
+                allow_hold_last_valid: bool = False, initialize_at_target: bool = False) -> GravityFeedforward:
         zero = [0.0] * 7
         cfg = self.config
         configured_scale = float(cfg.get("gravity_scale", 0.0)) if scale_override is None else float(scale_override)
@@ -279,7 +279,11 @@ class GravityFeedforwardManager:
         usable_scale = scale if not any(reason in fallback_reasons for reason in reasons) else 0.0
         dt = max(0.0, min(float(dt_s), 0.2))
         slew = _vector(cfg.get("torque_slew_nm_s", [0.5] * 7), "torque_slew_nm_s")
-        sent = [max(previous - rate * dt, min(previous + rate * dt, value)) for previous, rate, value in zip(self._previous, slew, target)]
+        if initialize_at_target and state == "FRESH" and not reasons:
+            sent = target
+        else:
+            sent = [max(previous - rate * dt, min(previous + rate * dt, value))
+                    for previous, rate, value in zip(self._previous, slew, target)]
         limited = any(abs(a - b) > 1e-12 for a, b in zip(sent, target))
         if limited:
             reasons.append("slew_limited")

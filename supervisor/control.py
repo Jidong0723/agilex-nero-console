@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 import secrets
 import math
 import threading
@@ -420,30 +421,51 @@ class OperationalSpaceController:
             state = self._set_authority(ArmWriter.SERVO, ServoMode.HOLDING, "OSC MIT session prepared", advance_epoch=True)
             epoch = int(state["control_epoch"])
             def measured_entry(q):
-                sample = self._osc.rx_snapshot() or {}
-                age = sample.get("age_s")
-                measured = sample.get("joints") or []
-                velocities = sample.get("velocities") or []
-                if (not isinstance(age, (float, int)) or not 0 <= age <= 0.06
-                        or len(measured) != 7 or len(velocities) != 7
-                        or not all(math.isfinite(float(x)) for x in [*measured, *velocities])
-                        or max(abs(float(x)) for x in velocities) > 0.04
-                        or max(abs(float(a) - float(b)) for a, b in zip(q, measured)) > 0.02):
-                    raise RuntimeError("MIT first frame requires fresh, settled measured joints")
-                command = entry_factory(list(measured))
-                command["motion_epoch"] = epoch
-                command["feedback_monotonic_ns"] = sample["fresh_received_at_monotonic_ns"]
-                return command
+                return self._build_confirmed_mit_entry(q, epoch, entry_factory)
             try:
                 entry = self.robot.call("p1", "prepare_impedance", measured_entry, config,
                     entry_guard=lambda: self.supervisor.allows_servo(None, epoch),
                     command_epoch=epoch, category="servo_position",
                     execute_guard=lambda: self.supervisor.allows_servo(None, epoch), dispatch_timeout_s=5.0)
                 self._last_impedance_mode_entry = entry.get("impedance_mode_entry")
-            except Exception:
+            except Exception as exc:
+                self._log("mit_preparation_failed", error=f"{type(exc).__name__}: {exc}")
                 self._set_authority(ArmWriter.NONE, ServoMode.SUSPENDED, "OSC MIT preparation failed", advance_epoch=True)
                 raise
             return state
+
+    def _build_confirmed_mit_entry(self, stable_q, epoch, entry_factory):
+        deadline = time.monotonic() + .65
+        detail = "no fresh sample"
+        while time.monotonic() < deadline:
+            if not self.supervisor.allows_servo(None, epoch):
+                raise PermissionError("MIT entry authority revoked")
+            sample = self._osc.rx_snapshot() or {}
+            age = sample.get("age_s")
+            q = sample.get("joints") or []
+            qd = sample.get("velocities") or []
+            if len(q) == len(qd) == 7 and all(math.isfinite(float(x)) for x in [*q, *qd]):
+                speed = max(map(abs, qd))
+                delta = max(abs(a - b) for a, b in zip(q, stable_q))
+                detail = f"feedback_age_s={age}, speed_rad_s={speed:.4f}, stable_pose_error_rad={delta:.4f}"
+                if isinstance(age, (float, int)) and 0 <= age <= .06 and speed <= .04 and delta <= .02:
+                    command = entry_factory(list(q))
+                    latest = self._osc.rx_snapshot() or {}
+                    latest_q, latest_qd = latest.get("joints") or [], latest.get("velocities") or []
+                    latest_age = latest.get("age_s")
+                    stamp = latest.get("fresh_received_at_monotonic_ns")
+                    if (isinstance(latest_age, (float, int)) and 0 <= latest_age <= .06
+                            and isinstance(stamp, int) and len(latest_q) == len(latest_qd) == 7
+                            and all(math.isfinite(float(x)) for x in [*latest_q, *latest_qd])
+                            and max(map(abs, latest_qd)) <= .04
+                            and max(abs(a - b) for a, b in zip(latest_q, q)) <= .002
+                            and time.monotonic() < deadline):
+                        command["motion_epoch"] = epoch
+                        command["feedback_monotonic_ns"] = stamp
+                        return command
+                    detail = "settled feedback changed or became stale while preparing gravity"
+            time.sleep(.01)
+        raise RuntimeError(f"MIT first frame requires fresh, settled measured joints ({detail})")
 
     def exit_osc_impedance(self, reason: str) -> dict[str, Any]:
         state = self._set_authority(ArmWriter.MODE_TRANSITION, ServoMode.SUSPENDED,
@@ -827,6 +849,36 @@ class OperationalSpaceController:
     def cpv_replay_diagnostic(self, token: str) -> dict[str, Any]:
         from supervisor.cpv_replay import start_replay
         return start_replay(self, token)
+
+    def start_gravity_balance_diagnostic(self, body: dict[str, Any]) -> dict[str, Any]:
+        from supervisor.gravity_balance import observe_gravity_balance
+
+        if body.get("confirm_supervised") is not True:
+            raise PermissionError("Gravity balance requires a supervised, clear test area")
+        with self._jobs_lock:
+            previous = getattr(self, "_gravity_balance_job", None)
+            if previous and previous["status"] == "running":
+                raise RuntimeError("A gravity balance trial is already running")
+            job = {"trial_id": secrets.token_hex(16), "status": "running"}
+            self._gravity_balance_job = job
+
+        def run():
+            try:
+                result = observe_gravity_balance(self, body)
+            except Exception as exc:
+                result = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+            with self._jobs_lock:
+                job.update(status="finished", result=result)
+
+        threading.Thread(target=run, name="gravity-balance-observation", daemon=True).start()
+        return {"trial_id": job["trial_id"], "status": "running"}
+
+    def gravity_balance_diagnostic_status(self, trial_id: str) -> dict[str, Any]:
+        with self._jobs_lock:
+            job = getattr(self, "_gravity_balance_job", None)
+            if not job or job["trial_id"] != trial_id:
+                raise ValueError("Gravity balance trial not found")
+            return dict(job)
 
     def grant_osc_tracking(self, session_id: str, epoch: int) -> bool:
         state = self.supervisor.snapshot()
@@ -1685,7 +1737,12 @@ class OperationalSpaceController:
     def osc_set_base_gravity(self, direction) -> dict[str, Any]:
         settings = self._osc.configure_impedance_gravity(
             direction, handoff_lock=self._handoff_lock, guard=self._guard_impedance_settings)
-        return {"ok": True, "gravity_settings": settings}
+        return {"ok": True, "gravity_settings": settings, "state": self.osc_state()}
+
+    def osc_set_workspace(self, mount, point_a, point_b) -> dict[str, Any]:
+        self._osc.configure_workspace(mount, point_a, point_b,
+                                      handoff_lock=self._handoff_lock, guard=self._guard_impedance_settings)
+        return {"ok": True, "state": self.osc_state()}
 
     def osc_set_impedance_gains(self, kp, kd) -> dict[str, Any]:
         settings = self._osc.configure_impedance_gains(
@@ -1962,7 +2019,22 @@ class OperationalSpaceController:
         except Exception as exc:
             common["gripper_width_m"] = None
             common["gripper_feedback_error"] = f"{type(exc).__name__}: {exc}"
-        return [self._decorate_measured_sample(sample, common) for sample in samples]
+        history_reader = getattr(getattr(self, "_transport_owner", None), "sent_mit_history", None)
+        history = []
+        if servo.get("output_mode") == "impedance" and callable(history_reader):
+            history = sorted((row["mit_capture"] for row in history_reader()
+                              if row["mit_capture"]["motion_epoch"] == common["motion_epoch"]),
+                             key=lambda row: row["sent_perf_ns"])
+        sent_times = [row["sent_perf_ns"] for row in history]
+        rows = []
+        for sample in samples:
+            row = self._decorate_measured_sample(sample, common)
+            feedback_ns = sample.get("alignment_monotonic_ns")
+            index = bisect_right(sent_times, feedback_ns) - 1 if sent_times and isinstance(feedback_ns, int) else -1
+            if index >= 0 and feedback_ns - sent_times[index] <= 100_000_000:
+                row["mit_command"] = history[index]
+            rows.append(row)
+        return rows
 
     def _decorate_measured_sample(self, sample: dict, common: dict) -> dict:
         joints = sample.get("joints")
@@ -1978,6 +2050,8 @@ class OperationalSpaceController:
             "joint_feedback_hz": sample.get("joint_feedback_hz"),
             "alignment_error_s": sample.get("alignment_error_s"),
             "latest_feedback_age_s": sample.get("latest_feedback_age_s"),
+            "motor_feedback": sample.get("motor_feedback"),
+            "arm_status_feedback": sample.get("arm_status_feedback"),
             "measured_tcp_pose": pose,
             "measured_tcp_source": "sdk_fk_from_sample_joints" if pose is not None else None,
             **common,

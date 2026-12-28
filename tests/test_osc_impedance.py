@@ -63,12 +63,13 @@ class OutputTests(unittest.TestCase):
 
     def test_lx_first_frame_has_measured_anchor_fresh_model_and_zero_slewed_torque(self):
         command = self.output.start(Q)
+        config = json.loads((ROOT / "config/osc_impedance.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(command["q_des_rad"], Q)
         self.assertEqual(command["tau_ff_nm"], [0] * 7)
         self.assertEqual(command["gravity"]["gravity_state"], "FRESH")
         self.assertEqual(command["gravity"]["gravity_scale"], 1.0)
-        self.assertEqual(command["kp"], [3.5] * 7)
-        self.assertEqual(command["kd"], [0.3] * 7)
+        self.assertEqual(command["kp"], config["kp"])
+        self.assertEqual(command["kd"], config["kd"])
 
     def test_mit_builder_leaves_velocity_to_the_sender(self):
         target = [0.101] * 7
@@ -213,6 +214,29 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(OutputSelection(Path(self.folder.name)).mode, "cpv")
         self.servo.hardware.prepare_osc_hardware.assert_not_called()
         self.servo.hardware.prepare_osc_impedance.assert_not_called()
+
+    def test_workspaces_follow_mount_and_survive_reload(self):
+        kwargs = {"handoff_lock": threading.RLock(), "guard": lambda: None}
+        self.runtime.configure_impedance_gravity([-1, 0, 0], **kwargs)
+        self.runtime.configure_workspace("side", [.3, .3, .5], [-.3, -.3, .12], **kwargs)
+        self.assertFalse(self.servo._pose_in_workspace({"position_m": [0, 0, .08]}))
+        self.assertTrue(self.servo._pose_in_workspace({"position_m": [0, 0, .12]}))
+        with self.assertRaises(PermissionError):
+            self.runtime.configure_workspace("table", [-.3, -.3, .1], [.3, .3, .5], **kwargs)
+        self.runtime.configure_workspace("side", [-1, -.8, -.1], [.8, .9, .95], **kwargs)
+        self.assertTrue(self.servo._pose_in_workspace({"position_m": [-.8, -.7, -.05]}))
+        with self.assertRaises(ValueError):
+            self.runtime.configure_workspace("side", [-1, -.3, .1], [-1, .3, .5], **kwargs)
+        self.runtime.configure_impedance_gravity([0, 0, -1], **kwargs)
+        self.runtime.configure_workspace("table", [-.25, -.25, .04], [.25, .25, .49], **kwargs)
+        self.assertTrue(self.servo._pose_in_workspace({"position_m": [0, 0, .08]}))
+        self.runtime.configure_impedance_gravity([-1, 0, 0], **kwargs)
+        self.servo.workspace_override = None
+        self.runtime._load_mount_settings()
+        self.assertEqual(self.servo._active_workspace()["min_xyz_m"], [-1, -.8, -.1])
+        self.servo.session = {"state": "ACTIVE"}
+        with self.assertRaises(PermissionError):
+            self.runtime.configure_workspace("side", [-.3, -.3, .1], [.3, .3, .5], **kwargs)
 
     def test_corrupt_config_falls_back_to_cpv_with_reason(self):
         selection = self.servo.output_selection
@@ -731,7 +755,8 @@ class InterfaceTests(unittest.TestCase):
     def test_first_frame_rejects_stale_rx_even_if_sdk_position_is_stable(self):
         self.controller._osc.rx_snapshot.return_value = {"age_s": .2, "joints": Q, "velocities": [0] * 7}
         self.controller._require_operational_control = Mock()
-        self.controller._set_authority = Mock(return_value={"control_epoch": 1})
+        self.controller._set_authority = Mock(return_value={"control_epoch": self.controller.supervisor.snapshot().epoch})
+        self.controller._log = Mock()
         self.controller.robot = SimpleNamespace(get_control_state=lambda: self.control,
             call=lambda priority, method, factory, config, **kw: factory(Q))
         builder = Mock()
@@ -855,7 +880,8 @@ class ServoIntegrationTests(unittest.TestCase):
     def test_moving_measured_joints_do_not_report_hold_ready(self):
         self.servo.trajectory_state = "HOLD_READY"
         original = self.servo._feedback_snapshot
-        self.servo._feedback_snapshot = lambda: {**original(), "velocities": [.1] * 7}
+        threshold = self.servo.config["solver"]["mit_hold_motion_threshold_rad_s"]
+        self.servo._feedback_snapshot = lambda: {**original(), "velocities": [threshold + .01] * 7}
         self.fixture.step()
         self.assertEqual(self.servo.trajectory_state, "BRAKING")
         command = self.fixture.hardware.publish_servo_position.call_args.args[0]
@@ -870,6 +896,19 @@ class ServoIntegrationTests(unittest.TestCase):
         self.fixture.feedback_age = .2
         with self.assertRaisesRegex(RuntimeError, "fresh feedback"):
             self.servo.impedance_hold_command()
+
+    def test_hand_guide_follows_measured_position_without_braking(self):
+        self.servo.trajectory_state = "GRAVITY_GUIDE"
+        self.servo.session["gravity_balance"] = "hand_guide"
+        original = self.servo._feedback_snapshot
+        self.servo._feedback_snapshot = lambda: {**original(), "joints": [.14] * 7, "velocities": [.1] * 7}
+        self.fixture.step()
+        command = self.fixture.hardware.publish_servo_position.call_args.args[0]
+        self.assertEqual(command["joint_target_rad"], [.14] * 7)
+        self.assertEqual(command["impedance_command"]["reference_action"], "hand_guide")
+        self.assertNotIn("hold_anchor_rad", command["impedance_command"])
+        self.assertEqual(self.servo.trajectory_state, "GRAVITY_GUIDE")
+        self.fixture.hardware.revoke_servo_targets.assert_not_called()
 
     def test_expired_gravity_in_hold_is_a_terminal_fault(self):
         self.servo.trajectory_state = "HOLD_READY"
