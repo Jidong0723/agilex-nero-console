@@ -154,10 +154,11 @@ class HardwareTxOwner:
         self._impedance_reference = None
         self._cpv_reference = None
         self._impedance_failed_epoch = None
+        self.servo_timing_trace = None
         self._cpv_generation_barrier: dict[int, int] = {}
         self._cpv_stop_generation_barrier: dict[int, int] = {}
         self._cpv_result_changed = threading.Condition(self._cpv_lock)
-        self._wake = threading.Condition()
+        self._wake = threading.Event()
         self._last_work_was_cpv = False
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="nero-hardware-tx", daemon=True)
@@ -199,6 +200,8 @@ class HardwareTxOwner:
                 "execute_guard": execute_guard,
             }
             self._cpv_mailbox = entry
+            if self.servo_timing_trace is not None:
+                entry["mailbox_ready_perf_ns"] = time.perf_counter_ns()
             self._cpv_results[revision] = {
                 "status": "pending", "mailbox_revision": revision,
                 "control_sample_id": entry.get("control_sample_id"),
@@ -206,8 +209,7 @@ class HardwareTxOwner:
             }
             self._trim_cpv_results()
             self._cpv_result_changed.notify_all()
-        with self._wake:
-            self._wake.notify()
+        self._wake.set()
         return {"status": "pending", "mailbox_revision": revision, "published_monotonic_ns": entry["published_monotonic_ns"]}
 
     def wait_cpv_result(self, mailbox_revision: int, timeout_s: float) -> dict[str, Any]:
@@ -246,8 +248,7 @@ class HardwareTxOwner:
                     "revoked_monotonic_ns": time.monotonic_ns(), "reason": reason,
                 }
             self._cpv_result_changed.notify_all()
-        with self._wake:
-            self._wake.notify()
+        self._wake.set()
         return {"ok": True, "revoked": revoked_revision is not None,
                 "mailbox_revision": revoked_revision, "reason": reason}
 
@@ -317,8 +318,7 @@ class HardwareTxOwner:
             self._sequence += 1
             sequence = self._sequence
         self._queue.put((self._PRIORITY[priority], sequence, envelope))
-        with self._wake:
-            self._wake.notify()
+        self._wake.set()
         completed = done.wait(
             None if dispatch_timeout_s is None else max(0.001, float(dispatch_timeout_s))
         )
@@ -360,8 +360,7 @@ class HardwareTxOwner:
                                                "control_sample_id": pending.get("control_sample_id"),
                                                "revoked_monotonic_ns": time.monotonic_ns(), "reason": "epoch advanced"}
                 self._cpv_result_changed.notify_all()
-        with self._wake:
-            self._wake.notify()
+        self._wake.set()
         return target
 
     def complete_epoch_transition(self, epoch: int, category: str) -> None:
@@ -382,8 +381,7 @@ class HardwareTxOwner:
             self._sequence += 1
             sequence = self._sequence
         self._queue.put((99, sequence, self._STOP))
-        with self._wake:
-            self._wake.notify_all()
+        self._wake.set()
         if self._thread is not threading.current_thread():
             self._thread.join(timeout=1.0)
 
@@ -398,6 +396,9 @@ class HardwareTxOwner:
 
     def _loop(self) -> None:
         while True:
+            # Clear before testing the work sources. A producer arriving after
+            # those tests must retain its wake-up until this thread waits.
+            self._wake.clear()
             envelope = self._take_high_priority_envelope()
             if envelope is self._STOP:
                 return
@@ -422,8 +423,7 @@ class HardwareTxOwner:
                 self._dispatch_cpv(cpv)
                 self._last_work_was_cpv = True
                 continue
-            with self._wake:
-                self._wake.wait(0.05)
+            self._wake.wait(0.05)
 
     def _take_high_priority_envelope(self) -> dict[str, Any] | None:
         with self._queue.mutex:
@@ -446,8 +446,8 @@ class HardwareTxOwner:
             return dict(entry) if entry is not None else None
 
     def _dispatch_envelope(self, envelope: dict[str, Any]) -> None:
+        dispatch_started_perf_ns = time.perf_counter_ns()
         try:
-            dispatch_started_perf_ns = time.perf_counter_ns()
             dispatch_started_ns = time.monotonic_ns()
             with self._active_lock:
                 self._active = {"method": envelope["method"], "priority": envelope["priority"],
@@ -469,6 +469,14 @@ class HardwareTxOwner:
         finally:
             with self._active_lock: self._active = None
             envelope["done"].set()
+            if self.servo_timing_trace is not None:
+                self.servo_timing_trace({
+                    "record_type": "osc_transport_envelope_timing",
+                    "method": envelope["method"],
+                    "priority": envelope["priority"],
+                    "dispatch_started_perf_ns": dispatch_started_perf_ns,
+                    "dispatch_finished_perf_ns": time.perf_counter_ns(),
+                })
 
     def _dispatch_cpv(self, entry: dict[str, Any]) -> None:
         revision = int(entry["mailbox_revision"])
@@ -582,6 +590,7 @@ class HardwareTxOwner:
                             return False
                         batch_started = True
                         return True
+                sdk_call_perf_ns = time.perf_counter_ns() if self.servo_timing_trace is not None else None
                 try:
                     result = self.backend.send_impedance_command(command, execute_guard=mit_guard)
                 except PermissionError as exc:
@@ -589,6 +598,7 @@ class HardwareTxOwner:
                         raise RuntimeError("MIT partial batch revoked; reference not committed") from exc
                     raise ServoWriteRevoked(str(exc)) from exc
             else:
+                sdk_call_perf_ns = time.perf_counter_ns() if self.servo_timing_trace is not None else None
                 result = self.backend.send_cpv_position(values)
             if isinstance(result, dict) and result.get("ok") is False:
                 raise RuntimeError(f"servo batch unsuccessful: {result}")
@@ -608,6 +618,20 @@ class HardwareTxOwner:
                            "joint_target_rad": list(values), "joint_velocity_rad_s": list(velocity),
                            "final_gate_limited": final_gate_limited})
             result["dispatch_started_perf_ns"] = started_perf_ns
+            if self.servo_timing_trace is not None:
+                self.servo_timing_trace({
+                    "record_type": "osc_send_timing",
+                    "control_sample_id": entry.get("control_sample_id"),
+                    "motion_epoch": entry["epoch"],
+                    "mailbox_revision": revision,
+                    "reference_action": (reference_candidate or {}).get("action"),
+                    "published_perf_ns": entry.get("published_perf_ns"),
+                    "mailbox_ready_perf_ns": entry.get("mailbox_ready_perf_ns"),
+                    "dispatch_started_perf_ns": started_perf_ns,
+                    "sdk_call_perf_ns": sdk_call_perf_ns,
+                    "sdk_return_perf_ns": finished_perf_ns,
+                    "joint_call_spans_perf_ns": result.get("joint_call_spans_perf_ns"),
+                })
             if cpv_candidate is not None:
                 self._cpv_reference.commit(cpv_candidate)
                 result["cpv_reference"] = self._cpv_reference.snapshot()

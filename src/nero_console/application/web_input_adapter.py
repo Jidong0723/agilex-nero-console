@@ -43,6 +43,7 @@ class WebInputAdapter:
         self.blocked_gesture = 0
         self.blocked_reason: str | None = None
         self.axes = ZERO
+        self.streaming = False
         self.scale = 1.0
         self.received_ns = 0
         self.started_ns = 0
@@ -68,6 +69,7 @@ class WebInputAdapter:
             self.blocked_reason = None
             self.output_sequence = int(session.get("sequence", 0))
             self.axes, self.pose, self.accepted_ns = ZERO, None, 0
+            self.streaming = False
             return self.binding
 
     def _check_owner(self, body: dict) -> None:
@@ -99,24 +101,26 @@ class WebInputAdapter:
                 return {"ok": False, "reason": self.blocked_reason or "intent expired; release the joystick and move it again"}
             if axes != ZERO and time.perf_counter_ns() - received >= INTENT_TTL_NS:
                 return {"ok": False, "reason": "intent expired; release the joystick and move it again"}
-            if self.axes != ZERO and (gesture > self.gesture or received - self.received_ns >= INTENT_TTL_NS):
+            if self.streaming and (received - self.received_ns >= INTENT_TTL_NS
+                                   or (self.axes != ZERO and gesture > self.gesture)):
                 self._halt("web joystick gesture changed or expired")
                 if axes != ZERO and gesture <= self.blocked_gesture:
                     return {"ok": False, "reason": "intent expired; release the joystick and move it again"}
             if axes == ZERO:
                 self.blocked_gesture = max(self.blocked_gesture, gesture)
-                self._halt("web joystick released")
             elif self.axes == ZERO:
                 self.started_ns = received
+                self.streaming = True
             self.gesture, self.axes, self.scale, self.received_ns = gesture, axes, scale, received
             self.wake.set()
             return {"ok": True}
 
     def _halt(self, reason: str) -> None:
-        moving = self.axes != ZERO
+        was_streaming = self.streaming
+        self.streaming = False
         self.blocked_gesture = max(self.blocked_gesture, self.gesture)
         self.axes, self.pose, self.accepted_ns = ZERO, None, 0
-        if moving:
+        if was_streaming:
             self.blocked_reason = reason
             self.pending_hold = reason
         self._flush_hold()
@@ -141,6 +145,7 @@ class WebInputAdapter:
                 self.pending_hold = None
                 self.binding = None
                 self.axes, self.pose, self.accepted_ns = ZERO, None, 0
+                self.streaming = False
                 self.blocked_gesture = max(self.blocked_gesture, self.gesture)
                 return dispatch(command)
         # Gripper RPC can run independently of the fast target pipe.
@@ -148,7 +153,7 @@ class WebInputAdapter:
 
     def _tick(self, now: int) -> None:
         self._flush_hold()
-        if self.axes == ZERO or self.owner is None:
+        if not self.streaming or self.owner is None:
             return
         if now - self.received_ns >= INTENT_TTL_NS:
             self._halt("web joystick intent timed out")
@@ -175,9 +180,9 @@ class WebInputAdapter:
             return
         # Integrate generator-to-generator elapsed time. Admission timestamps
         # measure cadence; IPC time is still part of the requested motion.
-        elapsed_ns = (now - self.generated_ns if self.accepted_ns
+        elapsed_ns = (now - max(self.generated_ns, self.started_ns) if self.accepted_ns
                       else min(PERIOD_NS, now - self.started_ns))
-        pose = advance_pose(self.pose, self.axes, self.scale, elapsed_ns / 1e9)
+        pose = self.pose if self.axes == ZERO else advance_pose(self.pose, self.axes, self.scale, elapsed_ns / 1e9)
         self.output_sequence += 1
         expiry = self.received_ns + INTENT_TTL_NS
         if self.accepted_ns:
@@ -194,6 +199,7 @@ class WebInputAdapter:
             "sequence": self.output_sequence, "submit_perf_ns": now,
             "accepted_perf_ns": admitted if accepted else None, "accepted": accepted,
             "target_pose": pose, "reason": result.get("reason"),
+            "neutral": self.axes == ZERO,
         })
         if not accepted:
             self._halt(str(result.get("reason") or "OSC rejected web target"))
@@ -214,7 +220,7 @@ class WebInputAdapter:
                         self._halt("web OSC submission failed")
                     except Exception as hold_error:
                         self.trace.append({"event": "error", "reason": str(hold_error), "perf_ns": time.perf_counter_ns()})
-                idle = self.axes == ZERO and self.pending_hold is None
+                idle = not self.streaming and self.pending_hold is None
                 self.wake.clear()
             if idle:
                 self.wake.wait(0.1)
@@ -233,6 +239,7 @@ class WebInputAdapter:
             self.pending_hold = None
             self.binding = None
             self.axes, self.pose, self.accepted_ns = ZERO, None, 0
+            self.streaming = False
 
     def close(self) -> None:
         try:

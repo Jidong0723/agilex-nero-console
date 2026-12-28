@@ -85,6 +85,7 @@ class Solver:
         np = self.np
         pin = self.pin
         started = time.perf_counter()
+        stage_start = time.perf_counter_ns()
         q_feedback = finite_vector(request.get("joint_angles_rad"), 7, "joint_angles_rad")
         measured_joint_angles = finite_vector(
             request.get("measured_joint_angles_rad", q_feedback), 7, "measured_joint_angles_rad"
@@ -132,11 +133,13 @@ class Solver:
         self.model.upperPositionLimit[:7] = solver_upper
         self.model.velocityLimit[:7] = velocity_limits
         qv = self._q(q_feedback)
+        fk_start = time.perf_counter_ns()
         pin.forwardKinematics(self.model, self.data, qv)
         pin.updateFramePlacements(self.model, self.data)
         jac = pin.computeFrameJacobian(self.model, self.data, qv, self.frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:, :7]
         singular_values = np.linalg.svd(jac, compute_uv=False)
         condition = float(singular_values[0] / max(singular_values[-1], 1e-9))
+        fk_end = time.perf_counter_ns()
         if condition > float(request.get("condition_limit", 2500.0)):
             return {"ok": False, "error": "singularity condition limit exceeded", "condition_number": condition}
 
@@ -226,21 +229,28 @@ class Solver:
         tasks = [frame_task, posture_task, damping_task]
         if center_task is not None:
             tasks.append(center_task)
+        ik_start = time.perf_counter_ns()
         dq = np.asarray(self.pink.solve_ik(configuration, tasks, dt, solver="quadprog", limits=limits), dtype=float)[:7]
+        ik_end = time.perf_counter_ns()
         tcp_twist = np.asarray(jac, dtype=float) @ dq
         jacobian_rank = int(np.linalg.matrix_rank(np.asarray(jac, dtype=float)))
         nullspace_velocity = dq - np.linalg.pinv(np.asarray(jac, dtype=float)) @ tcp_twist
         posture_error = np.asarray(q_feedback, dtype=float) - np.asarray(posture_reference, dtype=float)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        measured_fk_start = time.perf_counter_ns()
         measured_tcp = self.fk(measured_joint_angles)
+        measured_fk_end = time.perf_counter_ns()
         if request.get("report_measured_error"):
             measured_rotation = np.asarray(measured_tcp["rotation"], dtype=float)
             position_error = float(np.linalg.norm(np.asarray(measured_tcp["position_m"]) - command_tcp.translation))
             rotation_error = float(np.linalg.norm(pin.log3(measured_rotation.T @ command_tcp.rotation)))
+        reference_fk_start = time.perf_counter_ns()
+        reference_tcp = self.fk(q_feedback)
+        reference_fk_end = time.perf_counter_ns()
         return {
             "ok": True,
             "pink_joint_velocity_rad_s": dq.tolist(),
-            "tcp": self.fk(q_feedback),
+            "tcp": reference_tcp,
             # This FK uses the exact CAN-feedback joint vector attached to the
             # control sample.  It is telemetry only: Pink still solves from
             # q_feedback, the delay-compensated control estimate.
@@ -272,7 +282,17 @@ class Solver:
             "orientation_mode": "fixed_weight",
             "orientation_cost": orientation_cost,
             "feedback_limit_adjusted": bool(np.any(solver_lower < np.asarray(soft_lower)) or np.any(solver_upper > np.asarray(soft_upper))),
-            "timing_ms": {"pink": elapsed_ms},
+            "timing_ms": {
+                "pink": elapsed_ms,
+                "validation": (fk_start - stage_start) / 1e6,
+                "planning_fk_jacobian_svd": (fk_end - fk_start) / 1e6,
+                "task_setup": (ik_start - fk_end) / 1e6,
+                "ik_qp": (ik_end - ik_start) / 1e6,
+                "post_ik": (measured_fk_start - ik_end) / 1e6,
+                "measured_fk": (measured_fk_end - measured_fk_start) / 1e6,
+                "measured_error": (reference_fk_start - measured_fk_end) / 1e6,
+                "reference_fk": (reference_fk_end - reference_fk_start) / 1e6,
+            },
         }
 
 
@@ -297,10 +317,13 @@ def main() -> int:
 
     def receive() -> None:
         for line in sys.stdin:
+            received_perf_ns = time.perf_counter_ns()
             try:
                 payload = json.loads(line)
                 if not isinstance(payload, dict):
                     continue
+                payload["solver_input_perf_ns"] = received_perf_ns
+                payload["solver_input_decoded_perf_ns"] = time.perf_counter_ns()
                 # Queue.Queue.empty() is not a synchronization primitive on
                 # Windows.  Drain with get_nowait(), then retry the put so a
                 # producer/consumer race cannot silently discard every new
@@ -348,6 +371,7 @@ def main() -> int:
                 break
             continue
         started_ns = time.monotonic_ns()
+        started_perf_ns = time.perf_counter_ns()
         try:
             if latest.get("kind") == "fk":
                 response = {"ok": True, "kind": "fk", "tcp": solver.fk(finite_vector(latest.get("joint_angles_rad"), 7, "joint_angles_rad"))}
@@ -355,6 +379,7 @@ def main() -> int:
                 response = solver.solve(dict(latest))
         except Exception as exc:
             response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finished_perf_ns = time.perf_counter_ns()
         response.update({
             "input_sequence": latest.get("sequence"),
             "solver_request_id": latest.get("solver_request_id"),
@@ -368,7 +393,11 @@ def main() -> int:
             "osc_pink_written_monotonic_ns": latest.get("osc_pink_written_monotonic_ns"),
             "solver_monotonic_ns": started_ns,
             "solver_finished_monotonic_ns": time.monotonic_ns(),
+            "solver_started_perf_ns": started_perf_ns,
+            "solver_finished_perf_ns": finished_perf_ns,
         })
+        response.update({key: value for key, value in latest.items() if key.endswith("_perf_ns")})
+        response["solver_reply_begin_perf_ns"] = time.perf_counter_ns()
         print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
         if closed.is_set():
             break

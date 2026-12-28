@@ -111,15 +111,20 @@ class ImpedanceHardware:
         return {"ok": True, "impedance_mode_entry": self.last_entry}
 
     def _send(self, values, guard=None, command=None):
+        joint_call_spans = []
+
         def send_joint(joint):
             if command is not None:
                 self.validate(command)
             index = joint - 1
+            call_started = time.perf_counter_ns()
             self.backend.robot.move_mit(joint_index=joint,
                 p_des=values["q_des_rad"][index], v_des=values["dq_des_rad_s"][index],
                 kp=values["kp"][index], kd=values["kd"][index], t_ff=values["tau_ff_nm"][index])
+            joint_call_spans.append([call_started, time.perf_counter_ns()])
         times = send_joint_batch(send_joint, guard=guard)
         return {"ok": True, "joint_sent_monotonic_ns": times,
+            "joint_call_spans_perf_ns": joint_call_spans,
             "finished_monotonic_ns": times[-1], "batch_skew_ms": (times[-1] - times[0]) / 1e6,
             "mit_sent_reference": {"q_des_rad": list(values["q_des_rad"]),
                                    "v_des_rad_s": list(values["dq_des_rad_s"])},

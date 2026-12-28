@@ -242,6 +242,8 @@ class OperationalSpaceController:
             _ControllerOscCommandPort(self), _NeroOscRxPort(backend),
             Path(__file__).resolve().parents[1], osc_config,
         )
+        if osc_config.get("diagnostics", {}).get("detailed_timing", False):
+            self._transport_owner.servo_timing_trace = self._osc.append_timing_trace
 
     # ---- Sole transport-owner entry points ---------------------------------
     # OSC and HTTP handlers deliberately use these methods rather than the

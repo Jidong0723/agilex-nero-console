@@ -56,6 +56,7 @@ class _OscFeedbackReceiver:
     """Continuously sample the SDK RX cache without touching TX arbitration."""
 
     def __init__(self, source: _OscRxPort, control_hz: float) -> None:
+        self.timing_trace = None
         self._source = source
         self._period_s = 1.0 / max(50.0, float(control_hz))
         self._lock = threading.RLock()
@@ -162,6 +163,7 @@ class _OscFeedbackReceiver:
         while not self._stop.is_set():
             try:
                 requested_ns = time.monotonic_ns()
+                requested_perf_ns = time.perf_counter_ns()
                 row = self._source.read_cached_feedback()
                 received_ns = int(row.get("received_at_monotonic_ns") or time.monotonic_ns())
                 alignment_ns = time.perf_counter_ns()
@@ -199,6 +201,7 @@ class _OscFeedbackReceiver:
                             # observed; retain fresh_received separately for
                             # the motion-safety watchdog.
                             "alignment_monotonic_ns": alignment_ns,
+                            "read_requested_perf_ns": requested_perf_ns,
                             "monotonic_ns": self._last_fresh_received_ns,
                             "requested_monotonic_ns": requested_ns,
                             "received_monotonic_ns": received_ns,
@@ -207,6 +210,16 @@ class _OscFeedbackReceiver:
                         self._sample = sample
                         self._history.append(dict(sample))
                         self._last_error = None
+                    if self.timing_trace is not None:
+                        self.timing_trace({
+                            "record_type": "osc_rx_timing",
+                            "requested_perf_ns": requested_perf_ns,
+                            "sample_perf_ns": alignment_ns,
+                            "feedback_revision": sample["revision"],
+                            "sdk_joint_timestamp": sdk_timestamp,
+                            "sdk_timestamp_advanced": advanced,
+                            "sdk_feedback_hz": sample["joint_feedback_hz"],
+                        })
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
@@ -318,6 +331,7 @@ class KinematicsClient:
     """Latest-sample JSONL bridge for Pinocchio/Pink only."""
 
     def __init__(self, project_root: Path, config: dict[str, Any]) -> None:
+        self.timing_trace = None
         solver = config.get("solver", {})
         self.root = project_root
         python = Path(str(solver.get("python", "")))
@@ -366,6 +380,7 @@ class KinematicsClient:
         if self.process and self.process.poll() is None:
             return
         self.discard_before_epoch(0)
+        self.motion_requests = queue.Queue(maxsize=1)
         if not self.python.is_file() or not self.script.is_file() or not self.urdf.is_file():
             raise KinematicsUnavailable("Pinocchio/Pink solver executable, script, or URDF is missing")
         self._solver_urdf = Path(tempfile.gettempdir()) / f"nero_console_osc_{os.getpid()}.urdf"
@@ -375,7 +390,7 @@ class KinematicsClient:
             cwd=str(self.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        threading.Thread(target=self._read_stdout, name="osc-pink-reader", daemon=True).start()
+        threading.Thread(target=self._read_stdout, args=(self.process,), name="osc-pink-reader", daemon=True).start()
         try:
             ready = self.ready.get(timeout=max(1.0, self.startup_timeout_s))
         except queue.Empty as exc:
@@ -387,7 +402,7 @@ class KinematicsClient:
         self._writer_process = self.process
         threading.Thread(
             target=self._motion_writer,
-            args=(self.process,),
+            args=(self.process, self.motion_requests),
             name="osc-pink-writer",
             daemon=True,
         ).start()
@@ -457,14 +472,16 @@ class KinematicsClient:
                     except queue.Empty:
                         break
 
-    def _read_stdout(self) -> None:
-        process = self.process
-        if process is None or process.stdout is None:
+    def _read_stdout(self, process: subprocess.Popen[str]) -> None:
+        if process is not self.process or process.stdout is None:
             return
         with self.lock:
             self._debug["reader_alive"] = True
         try:
             for line in process.stdout:
+                if process is not self.process:
+                    return
+                received_perf_ns = time.perf_counter_ns()
                 try:
                     payload = json.loads(line)
                     if not isinstance(payload, dict):
@@ -500,8 +517,20 @@ class KinematicsClient:
                     if response_epoch < self.minimum_epoch:
                         continue
                     with self._response_condition:
+                        payload["osc_pink_received_perf_ns"] = received_perf_ns
+                        payload["osc_pink_response_ready_perf_ns"] = time.perf_counter_ns()
                         self._latest_motion_response = payload
                         self._response_condition.notify_all()
+                    if self.timing_trace is not None:
+                        self.timing_trace({
+                            "record_type": "osc_solver_reply_timing",
+                            "control_sample_id": payload.get("control_sample_id"),
+                            "motion_epoch": response_epoch,
+                            "solver_request_id": payload.get("solver_request_id"),
+                            "solver_ns": {key: value for key, value in payload.items()
+                                          if key.endswith("_perf_ns")},
+                            "solver_stages_ms": payload.get("timing_ms"),
+                        })
                     try:
                         self.responses.put_nowait(payload)
                     except queue.Full:
@@ -526,7 +555,8 @@ class KinematicsClient:
                 self._debug["reader_error"] = f"{type(exc).__name__}: {exc}"
         finally:
             with self.lock:
-                self._debug["reader_alive"] = False
+                if self.process is process:
+                    self._debug["reader_alive"] = False
 
     def submit(self, payload: dict[str, Any]) -> None:
         is_motion = payload.get("kind") != "fk"
@@ -536,6 +566,7 @@ class KinematicsClient:
                 raise KinematicsUnavailable("Pinocchio/Pink solver is unavailable")
             process = self.process
             stdin = process.stdin
+            requests = self.motion_requests
             if is_motion:
                 self._debug["offered"] = int(self._debug["offered"]) + 1
         # Motion is a one-slot latest-value mailbox. The persistent writer is
@@ -543,30 +574,43 @@ class KinematicsClient:
         # so an overwritten request never masquerades as submitted work.
         if is_motion:
             request = dict(payload)
+            enqueue_begin_ns = time.perf_counter_ns() if self.timing_trace is not None else None
             try:
-                self.motion_requests.put_nowait(request)
+                requests.put_nowait(request)
             except queue.Full:
                 try:
-                    self.motion_requests.get_nowait()
+                    requests.get_nowait()
                 except queue.Empty:
                     pass
-                self.motion_requests.put_nowait(request)
+                requests.put_nowait(request)
+            if self.timing_trace is not None:
+                self.timing_trace({
+                    "record_type": "osc_solver_enqueue_timing",
+                    "control_sample_id": request.get("control_sample_id"),
+                    "motion_epoch": request.get("motion_epoch"),
+                    "requested_perf_ns": request.get("osc_pink_requested_perf_ns"),
+                    "enqueue_begin_perf_ns": enqueue_begin_ns,
+                    "enqueue_end_perf_ns": time.perf_counter_ns(),
+                    "native_thread_id": threading.get_native_id(),
+                })
             return
         line = json.dumps(payload, ensure_ascii=False) + "\n"
         stdin.write(line)
         stdin.flush()
 
-    def _motion_writer(self, process: subprocess.Popen[str]) -> None:
+    def _motion_writer(self, process: subprocess.Popen[str], requests: queue.Queue) -> None:
         stdin = process.stdin
         if stdin is None:
             return
         while self.process is process and process.poll() is None:
+            wait_started_ns = time.perf_counter_ns() if self.timing_trace is not None else None
             try:
-                payload = self.motion_requests.get(timeout=0.1)
+                payload = requests.get(timeout=0.1)
             except queue.Empty:
                 continue
             if payload is None or self.process is not process:
                 return
+            dequeued_perf_ns = time.perf_counter_ns()
             with self.lock:
                 self._solver_request_id += 1
                 request_id = self._solver_request_id
@@ -582,8 +626,23 @@ class KinematicsClient:
                     "sequence": payload.get("sequence"),
                 }
             try:
+                payload["osc_pink_dequeued_perf_ns"] = dequeued_perf_ns
+                payload["osc_pink_write_begin_perf_ns"] = time.perf_counter_ns()
                 stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 stdin.flush()
+                if self.timing_trace is not None:
+                    self.timing_trace({
+                        "record_type": "osc_solver_write_timing",
+                        "control_sample_id": payload.get("control_sample_id"),
+                        "motion_epoch": payload.get("motion_epoch"),
+                        "solver_request_id": request_id,
+                        "requested_perf_ns": payload.get("osc_pink_requested_perf_ns"),
+                        "dequeued_perf_ns": dequeued_perf_ns,
+                        "wait_begin_perf_ns": wait_started_ns,
+                        "native_thread_id": threading.get_native_id(),
+                        "write_begin_perf_ns": payload["osc_pink_write_begin_perf_ns"],
+                        "write_end_perf_ns": time.perf_counter_ns(),
+                    })
             except (OSError, ValueError) as exc:
                 with self.lock:
                     self._debug["reader_error"] = f"solver request {request_id} write failed: {exc}"
@@ -592,12 +651,13 @@ class KinematicsClient:
     def solve_current(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any] | None:
         """Return only the response for this exact control sample and target."""
         payload = dict(payload)
+        payload["osc_pink_requested_perf_ns"] = time.perf_counter_ns()
+        deadline_ns = payload["osc_pink_requested_perf_ns"] + round(max(0.0, float(timeout_s)) * 1e9)
         payload["osc_pink_requested_monotonic_ns"] = time.monotonic_ns()
         expected_sample = int(payload.get("control_sample_id", -1))
         expected_epoch = int(payload.get("motion_epoch", -1))
         expected_generation = int(payload.get("target_generation", -1))
         self.submit(payload)
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._response_condition:
             while True:
                 candidate = self._latest_motion_response
@@ -609,6 +669,9 @@ class KinematicsClient:
                     )
                     if matches:
                         self._latest_motion_response = None
+                        if int(candidate.get("osc_pink_response_ready_perf_ns", deadline_ns)) > deadline_ns:
+                            self._debug["discarded"] = int(self._debug["discarded"]) + 1
+                            return None
                         self._debug["accepted"] = int(self._debug["accepted"]) + 1
                         self._last_response_request_id = int(candidate.get("solver_request_id", 0) or 0)
                         return candidate
@@ -621,10 +684,10 @@ class KinematicsClient:
                             "motion_epoch": candidate.get("motion_epoch"),
                             "target_generation": candidate.get("target_generation"),
                         }
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                remaining_ns = deadline_ns - time.perf_counter_ns()
+                if remaining_ns <= 0:
                     return None
-                self._response_condition.wait(timeout=min(remaining, 0.001))
+                self._response_condition.wait(timeout=remaining_ns / 1e9)
 
     def poll(self, epoch: int, target_generation: int | None = None, max_target_lag: int = 1) -> dict[str, Any] | None:
         # A continuously updated target normally receives its Pink result one
@@ -1014,6 +1077,8 @@ class _OperationalSpaceServo:
         trace_path = project_root / "runtime" / "logs" / "pico" / f"pico-osc-{time.strftime('%Y%m%d-%H%M%S')}-{id(self):x}.jsonl"
         self.pico_trace_logger = AsyncJsonlTraceLogger(trace_path, {"component": "osc_control_loop"})
         self.solver = KinematicsClient(project_root, config)
+        if config.get("diagnostics", {}).get("detailed_timing", False):
+            self.solver.timing_trace = self.pico_trace_logger.append
         self.authority = JointLimitAuthority(self.solver.urdf, config)
         self.supervisor = SafetySupervisor(config.get("safety_supervisor", {}))
         self.lock = threading.RLock()
@@ -1162,6 +1227,7 @@ class _OperationalSpaceServo:
             "joint_target_rad": position,
             "joint_velocity_rad_s": velocity,
             "published_monotonic_ns": time.monotonic_ns(),
+            "published_perf_ns": time.perf_counter_ns(),
             "max_joint_speed_rad_s": float(self.limits.get("joint_speed_rad_s", DEFAULT_JOINT_SPEED_RAD_S)),
             "max_joint_acceleration_rad_s2": max(float(value) for value in self.supervisor.limit_data["acceleration_rad_s2"]),
             "gate_ok": gate_ok,
@@ -1434,6 +1500,29 @@ class _OperationalSpaceServo:
                 # response safe for the new clutch.
                 self.solver.close()
                 self.solver.start()
+                warm_solver = getattr(self.solver, "solve_current", None)
+                if not gravity_balance and callable(warm_solver):
+                    warm_q = (list(self._wait_for_feedback()["joints"]) if execution_mode == "hardware"
+                              else _finite_vector(self.config.get("shadow_initial_joints_rad", [0.0] * 7),
+                                                  7, "shadow_initial_joints_rad"))
+                    warm_pose = self._current_tcp_pose(warm_q)
+                    warm_limits = self.supervisor._require()
+                    _, warm_tuning = self.tuning.snapshot()
+                    warm_result = warm_solver({
+                        **self.config.get("solver", {}), **warm_tuning,
+                        "control_sample_id": 0, "motion_epoch": self.motion_epoch, "target_generation": 0,
+                        "joint_angles_rad": warm_q, "measured_joint_angles_rad": warm_q,
+                        "target_position_m": warm_pose["position_m"],
+                        "target_orientation_xyzw": warm_pose["orientation_xyzw"],
+                        "posture_reference_rad": warm_q,
+                        "joint_speed_limit_rad_s": warm_limits["speed_rad_s"],
+                        "joint_acceleration_limit_rad_s2": warm_limits["acceleration_rad_s2"],
+                        "soft_lower_rad": warm_limits["soft_lower_rad"],
+                        "soft_upper_rad": warm_limits["soft_upper_rad"],
+                        "report_measured_error": True,
+                    }, 1.0)
+                    if not warm_result:
+                        raise KinematicsUnavailable("Pink tracking warm-up did not return a result")
                 if self.output_selection.mode == "impedance":
                     from motion.osc_impedance import ImpedanceOutput, validate_impedance_position
                     if execution_mode == "hardware":
@@ -2050,38 +2139,78 @@ class _OperationalSpaceServo:
         return True, "resumed from HOLD_READY"
 
     def _loop(self) -> None:
-        hz = float(self.runtime.get("control_hz", 50)); period = 1.0 / hz
+        period_ns = round(1e9 / float(self.runtime.get("control_hz", 50)))
+        period = period_ns / 1e9
+        # Allow normal timestamp/dispatch jitter around a grid point. Any
+        # larger miss drops that slot and all earlier slots outright.
+        late_limit_ns = min(1_000_000, period_ns // 10)
         solver_config = self.config.get("solver", {})
         mit_hold_motion_threshold = float(solver_config.get(
             "mit_hold_motion_threshold_rad_s", solver_config.get("hold_velocity_epsilon_rad_s", 0.005)
         ))
         # perf_counter has sub-millisecond resolution on Windows, unlike the
         # coarse scheduler-facing monotonic clock on this host.
-        clock = time.perf_counter
-        next_tick, previous_tick = clock(), None
+        clock = time.perf_counter_ns
+        origin_ns = clock()
+        slot, skipped_slots = 0, 0
+        previous_tick_ns = None
+        detailed_timing = bool(self.config.get("diagnostics", {}).get("detailed_timing", False))
+        tick_id = 0
+        last_sleep_start_ns = None
+        last_sleep_end_ns = None
+        last_yield_end_ns = None
+        spin_start_ns = None
+        spin_start_cpu_ns = None
         smoothing_enabled = self.runtime.get("web_cpv_translation_smoothing") is True
         translation_filter = None
         smoothing_reference = None
         while not self.stop_event.is_set():
-            delay = next_tick - clock()
-            if delay > 0:
-                # Windows wait handles can round an event wait to 31 ms. Use
-                # short sleeps while there is time left, then a short
-                # high-resolution spin so a 20 ms servo cycle is not turned
-                # into a scheduler-dependent 31 ms cycle.
-                while delay > 0 and not self.stop_event.is_set():
-                    if delay > 0.005:
-                        time.sleep(0.001)
-                    else:
-                        pass
-                    delay = next_tick - clock()
+            scheduled_ns = origin_ns + slot * period_ns
+            tick_ns = clock()
+            while tick_ns < scheduled_ns and not self.stop_event.is_set():
+                delay_ns = scheduled_ns - tick_ns
+                # Reserve time for a delayed OS wake-up. In that window yield
+                # to the solver and CAN threads, then spin only at the edge.
+                if delay_ns > 4_000_000:
+                    if detailed_timing:
+                        last_sleep_start_ns = clock()
+                    time.sleep(min(1_000_000, delay_ns - 4_000_000) / 1e9)
+                    if detailed_timing:
+                        last_sleep_end_ns = clock()
+                elif delay_ns > 350_000:
+                    time.sleep(0)
+                    if detailed_timing:
+                        last_yield_end_ns = clock()
+                elif detailed_timing and spin_start_ns is None:
+                    spin_start_ns = tick_ns
+                    spin_start_cpu_ns = time.thread_time_ns()
+                tick_ns = clock()
+            if self.stop_event.is_set():
+                break
+            if tick_ns - scheduled_ns > late_limit_ns:
+                next_slot = (tick_ns - origin_ns) // period_ns + 1
+                skipped_slots += next_slot - slot
+                slot = next_slot
                 continue
-            tick = clock()
-            # Do not catch up missed ticks in a burst. A burst produces
-            # artificial 1 ms control intervals while Pink is still
-            # configured around the nominal 20 ms servo period.
-            next_tick = tick + period
-            actual_dt = period if previous_tick is None else tick - previous_tick; previous_tick = tick
+            slot += 1
+            tick_id += 1
+            marks = {"scheduled": scheduled_ns, "tick": tick_ns} if detailed_timing else None
+            cpu_started_ns = time.thread_time_ns() if detailed_timing else None
+            if marks is not None:
+                marks["last_sleep_start"] = last_sleep_start_ns
+                marks["last_sleep_end"] = last_sleep_end_ns
+                marks["last_yield_end"] = last_yield_end_ns
+                marks["spin_start"] = spin_start_ns
+                spin_cpu_ns = None if spin_start_cpu_ns is None else cpu_started_ns - spin_start_cpu_ns
+                last_sleep_start_ns = last_sleep_end_ns = last_yield_end_ns = None
+                spin_start_ns = spin_start_cpu_ns = None
+            session = None
+            sample_id = None
+            pink = None
+            publication = None
+            feedback = None
+            actual_dt = period if previous_tick_ns is None else (tick_ns - previous_tick_ns) / 1e9
+            previous_tick_ns = tick_ns
             try:
                 tuning_revision, tuning = self.tuning.snapshot()
                 if tuning_revision != self._cycle_tuning_revision:
@@ -2103,7 +2232,11 @@ class _OperationalSpaceServo:
                 if not .001 <= actual_dt <= .2:
                     self._fault_zero(f"invalid OSC control interval: {actual_dt}", shadow)
                     continue
+                if marks is not None:
+                    marks["feedback_begin"] = time.perf_counter_ns()
                 feedback = None if shadow else self._feedback_snapshot()
+                if marks is not None:
+                    marks["feedback_end"] = time.perf_counter_ns()
                 shadow_feedback_q: list[float] | None = None
                 if shadow:
                     if self.shadow_plant is not None:
@@ -2162,6 +2295,8 @@ class _OperationalSpaceServo:
                                            ("position_rad", "velocity_rad_s", "acceleration_rad_s2")}
                         self.last_sent_velocity = list(reference["velocity_rad_s"])
                 soft_stale = feedback_age > float(self.limits.get("feedback_soft_stale_s", 0.06))
+                if marks is not None:
+                    marks["reference_ready"] = time.perf_counter_ns()
                 hard_stale = feedback_age > float(self.limits.get("feedback_hard_stale_s", 0.15))
                 age = float("inf") if not command else max(0.0, (time.monotonic_ns() - int(command["host_monotonic_ns"])) / 1e9)
                 with self.lock:
@@ -2294,6 +2429,8 @@ class _OperationalSpaceServo:
                     continue
                 data = self.supervisor._require()
                 cycle_started_perf_ns = time.perf_counter_ns()
+                if marks is not None:
+                    marks["request_begin"] = cycle_started_perf_ns
                 target_generation = int((command or {}).get("target_generation", self.target_generation))
                 self.control_sample_id += 1
                 sample_id = self.control_sample_id
@@ -2329,6 +2466,8 @@ class _OperationalSpaceServo:
                 # describe the real arm, not completion of the reference alone.
                 request["report_measured_error"] = True
                 solve_current = getattr(self.solver, "solve_current", None)
+                if marks is not None:
+                    marks["solver_call"] = time.perf_counter_ns()
                 if callable(solve_current):
                     pink = solve_current(request, float(self.config.get("solver", {}).get("synchronous_response_budget_s", 0.008)))
                 else:
@@ -2337,6 +2476,8 @@ class _OperationalSpaceServo:
                         pink = self.solver.poll(epoch, target_generation, 0)
                     except TypeError:
                         pink = self.solver.poll(epoch, target_generation)
+                if marks is not None:
+                    marks["solver_return"] = time.perf_counter_ns()
                 if pink and pink.get("tuning_revision", tuning_revision) != tuning_revision:
                     pink = None
                 if pink and pink.get("ok"):
@@ -2442,6 +2583,8 @@ class _OperationalSpaceServo:
                     float(current) + float(command) * actual_dt
                     for current, command in zip(planning_q, final_velocity)
                 ]
+                if marks is not None:
+                    marks["gate_end"] = time.perf_counter_ns()
                 output_fields = {}
                 if self.impedance_output:
                     if hard_stale:
@@ -2490,10 +2633,14 @@ class _OperationalSpaceServo:
                     self._set_result(True, result_reason, robot_commands_sent=False, solver=pink if pink and pink.get("ok") else None, supervisor=supervisor_report, gate_reason=gate_reason, gate_limited=gate_limited, final_joint_target_rad=list(position_target), final_joint_velocity_rad_s=list(final_velocity))
                     batch = None
                 else:
+                    if marks is not None:
+                        marks["publish_begin"] = time.perf_counter_ns()
                     publication = self._publish_joint_reference(
                         session, epoch, list(position_target), list(final_velocity), gate_ok=gate_ok,
                         control_sample_id=sample_id, target_generation=target_generation, gate_limited=gate_limited,
                         sequence=int((command or {}).get("sequence", session.get("sequence", 0))), **output_fields)
+                    if marks is not None:
+                        marks["publish_end"] = time.perf_counter_ns()
                     self.pico_trace_logger.append({"record_type": "osc_cpv_published", "monotonic_ns": time.monotonic_ns(), "control_sample_id": sample_id, "motion_epoch": epoch, "target_generation": target_generation, "gate_ok": gate_ok, "gate_limited": gate_limited, "gate_reason": gate_reason, "mailbox_revision": publication.get("mailbox_revision") if isinstance(publication, dict) else None})
                     with self.lock:
                         self.output_count += 1
@@ -2623,6 +2770,31 @@ class _OperationalSpaceServo:
                 self._set_result(False, str(exc), robot_commands_sent=False)
             except Exception as exc:
                 self._fault_zero(f"osc loop: {type(exc).__name__}: {exc}", shadow=bool((self.session or {}).get("execution_mode") == "shadow"))
+            finally:
+                if marks is not None and session and session.get("state") == "ACTIVE":
+                    marks["body_end"] = time.perf_counter_ns()
+                    self.pico_trace_logger.append({
+                        "record_type": "osc_tick_timing",
+                        "tick_id": tick_id,
+                        "schedule_slot": slot - 1,
+                        "skipped_slots_total": skipped_slots,
+                        "motion_epoch": self.motion_epoch,
+                        "control_sample_id": sample_id,
+                        "trajectory_state": self.trajectory_state,
+                        "period_ns": round(actual_dt * 1e9),
+                        "thread_cpu_ns": time.thread_time_ns() - cpu_started_ns,
+                        "thread_cpu_total_ns": cpu_started_ns,
+                        "native_thread_id": threading.get_native_id(),
+                        "spin_cpu_ns": spin_cpu_ns,
+                        "marks_ns": marks,
+                        "feedback_revision": (feedback or {}).get("revision"),
+                        "feedback_sample_perf_ns": (feedback or {}).get("alignment_monotonic_ns"),
+                        "feedback_read_requested_perf_ns": (feedback or {}).get("read_requested_perf_ns"),
+                        "solver_ns": {key: value for key, value in (pink or {}).items()
+                                      if key.endswith("_perf_ns")},
+                        "solver_stages_ms": (pink or {}).get("timing_ms"),
+                        "mailbox_revision": (publication or {}).get("mailbox_revision"),
+                    })
 
     def _fault_zero(self, reason: str, shadow: bool) -> None:
         with self.lock:
@@ -2642,9 +2814,18 @@ class _OperationalSpaceServo:
 class OscRuntime:
     """Internal OSC facade; the Servo implementation never escapes this type."""
 
+    def append_timing_trace(self, record: dict[str, Any]) -> None:
+        self._servo.pico_trace_logger.append(record)
+
+    def _append_rx_timing_trace(self, record: dict[str, Any]) -> None:
+        if (self._servo.session or {}).get("state") == "ACTIVE":
+            self.append_timing_trace(record)
+
     def __init__(self, hardware: OscHardwarePort, rx: _OscRxPort, project_root: Path, config: dict[str, Any]) -> None:
         self._receiver = _OscFeedbackReceiver(rx, float((config.get("runtime") or {}).get("control_hz", 50)))
         self._servo = _OperationalSpaceServo(hardware, project_root, config, self._receiver)
+        if config.get("diagnostics", {}).get("detailed_timing", False):
+            self._receiver.timing_trace = self._append_rx_timing_trace
         self._impedance_config_path = project_root / "config" / "osc_impedance.json"
         self._gravity_settings = None
         self._load_mount_settings()

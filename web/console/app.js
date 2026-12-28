@@ -413,6 +413,8 @@
     state.webBinding = null;
     state.webAdapterEpoch = null;
     state.intentMoving = false;
+    state.intentGesture = 0;
+    state.intentBusy = false;
     resetInput();
   }
 
@@ -1063,16 +1065,17 @@
     if (!state.webAdapterActive || current.state !== "ACTIVE" || current.client_id !== clientId) return;
     const axes = velocity();
     const moving = axes.some(value => Math.abs(value) > 1e-6);
-    if (!moving && !state.intentMoving) return;
+    if (!moving && !state.intentGesture) return;
 
     // Release bypasses the normal in-flight request. The sequence prevents a
     // delayed nonzero request from reviving a released gesture.
-    if (moving && state.intentBusy) return;
+    const releasing = !moving && state.intentMoving;
+    if (!releasing && state.intentBusy) return;
     const sequence = Math.max(state.intentSequence + 1, Date.now() * 1000);
     state.intentSequence = sequence;
     if (moving && !state.intentMoving) state.intentGesture = sequence;
     state.intentMoving = moving;
-    if (moving) state.intentBusy = true;
+    state.intentBusy = sequence;
     const generation = state.requestGeneration;
     const gesture = state.intentGesture;
     void api("/api/adapters/web/intent", "POST", {
@@ -1088,7 +1091,7 @@
       }
       phase(`摇杆输入已停止：${error.message}`, true);
     }).finally(() => {
-      if (moving) state.intentBusy = false;
+      if (state.intentBusy === sequence) state.intentBusy = false;
     });
   }
 

@@ -4,15 +4,34 @@ import json
 import tempfile
 import time
 import unittest
+from itertools import chain, count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from motion.osc import OscRuntime, _OperationalSpaceServo
+from motion.osc import KinematicsClient, OscRuntime, _OperationalSpaceServo
 
 
 ROOT = Path(__file__).resolve().parents[1]
 POSE = {"position_m": [0.1, 0.2, 0.3], "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]}
+
+
+class SolverDeadlineTests(unittest.TestCase):
+    def test_matching_reply_must_be_ready_within_the_high_resolution_budget(self):
+        client = KinematicsClient(ROOT, {})
+        sample = {"control_sample_id": 1, "motion_epoch": 2, "target_generation": 3}
+        for elapsed_ns in (4_900_000, 5_100_000):
+            with self.subTest(elapsed_ns=elapsed_ns):
+                def submit(request):
+                    client._latest_motion_response = {
+                        **sample,
+                        "osc_pink_response_ready_perf_ns": request["osc_pink_requested_perf_ns"] + elapsed_ns,
+                    }
+
+                with patch.object(client, "submit", side_effect=submit):
+                    response = client.solve_current(sample, .005)
+                self.assertEqual(response is not None, elapsed_ns < 5_000_000)
+                self.assertIsNone(client._latest_motion_response)
 
 
 class DirectCpvTests(unittest.TestCase):
@@ -20,6 +39,9 @@ class DirectCpvTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.config = json.loads((ROOT / "config/osc.json").read_text(encoding="utf-8"))
+        # The numeric assertions below use a 20 ms integration step.
+        self.config["runtime"]["control_hz"] = 50
+        self.config["solver"]["dt_s"] = .02
         self.config["solver"]["urdf"] = str(ROOT / "vendor/nero_description/nero_description.urdf")
         self.config["solver"]["joint_acceleration_limit_rad_s2"] = 2.0
         self.config["state_estimator"]["enabled"] = False
@@ -89,6 +111,21 @@ class DirectCpvTests(unittest.TestCase):
         self.servo._loop()
         self.assertEqual(len(self.servo._cycle_trace), self.servo.output_count)
         return self.servo.last_output
+
+    def test_scheduler_skips_overdue_slots_and_keeps_original_phase(self):
+        self.config["runtime"]["control_hz"] = 100
+        origin = 1_000_000_000
+        clock = chain((origin, origin + 23_000_000, origin + 30_000_000),
+                      count(origin + 30_001_000, 1000))
+        with patch("motion.osc.time.perf_counter_ns", side_effect=clock), \
+                patch("motion.osc.time.sleep") as sleep:
+            self.step()
+        sleep.assert_not_called()
+        timing = self.servo.pico_trace_logger.append.call_args.args[0]
+        self.assertEqual(timing["schedule_slot"], 3)
+        self.assertEqual(timing["skipped_slots_total"], 3)
+        self.assertEqual(timing["marks_ns"]["tick"], origin + 30_000_000)
+        self.hardware.publish_servo_position.assert_called_once()
 
     def test_hardware_integrates_acceleration_limited_velocity_once(self):
         result = self.step()

@@ -153,13 +153,17 @@ def run(path, pink=False):
             assert intent(sequence, 1)["ok"], rows[-5:]
             time.sleep((0.047, 0.065, 0.089)[sequence % 3])
         assert intent(sequence + 2, 1, False)["ok"]
-        stopped_count = len(accepted(1))
         assert intent(sequence + 1, 1)["superseded"]
         assert not intent(sequence + 3, 1)["ok"]
-        assert hold_seen("released"), (rows[-8:], request("osc/state")["last_result"])
-        wait_for(lambda: request("osc/state")["diagnostics"]["trajectory_state"] == "HOLD_READY")
-        assert len(accepted(1)) == stopped_count
-        moving = accepted(1)
+        for offset in range(4, 13):
+            assert intent(sequence + offset, 1, False)["ok"]
+            time.sleep(.04)
+        sequence += 9
+        neutral = [row for row in accepted(1) if row.get("neutral")]
+        assert len(neutral) >= 10 and all(row["target_pose"] == neutral[0]["target_pose"] for row in neutral)
+        assert not hold_seen("released"), rows[-8:]
+        assert request("osc/state")["diagnostics"]["trajectory_state"] == "RUNNING"
+        moving = [row for row in accepted(1) if not row.get("neutral")]
         stats = frequency(moving)
         assert stats["min_per_second"] >= 50 and stats["over_40_ms"] == 0, stats
         assert len(moving) >= 250, stats
