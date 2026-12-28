@@ -569,6 +569,27 @@ class NeroRobot:
             time.sleep(poll_interval)
         return {"ok": False, "timeout_s": timeout, "fields": last}
 
+    def feedback_geometry(self, joints: list[float], *, include_links: bool = True) -> dict[str, Any] | None:
+        """Pure SDK kinematics for one measured sample. No SDK I/O."""
+        robot = self.robot
+        transform = getattr(robot, "get_flange2tcp_pose", None)
+        q = self._float_list(joints, 7)
+        if q is None or not all(math.isfinite(value) for value in q) or not callable(transform):
+            return None
+        if not include_links:
+            return {"tcp_pose": transform(robot.fk(q))}
+        from pyAgxArm.utiles.mdh_kinematics import fk_from_mdh, get_mdh
+
+        frames: list[list[float]] = []
+        flange = fk_from_mdh(get_mdh("nero"), q, joint_frames=frames)
+        tcp = transform(flange)
+        positions = [[f[3], f[7], f[11]] for f in frames]
+        return {
+            "tcp_pose": tcp,
+            "link_positions_m": [[0.0, 0.0, 0.0], *positions, tcp[:3]],
+            "joint_axes": [[[f[i], f[i + 4], f[i + 8]] for i in (0, 1)] for f in frames],
+        }
+
     def read_state(self, include_motor_states: bool = False) -> RobotState:
         self._require_connected()
         raw = {
@@ -584,26 +605,32 @@ class NeroRobot:
             raw["motor_states"] = motor_states
             raw["driver_states"] = driver_states
         joint_values = self._float_list(as_list(unwrap_msg(raw["joint_angles"])), 7)
+        joint_source = "follower"
         if self._control_mode == "FREEDRIVE" and self._freedrive_backend == "leader":
             leader = self._read_leader_feedback()
             if leader is not None:
                 joint_values = leader["joint_angles_rad"]
                 raw["leader_joint_angles"] = leader
-                # In Leader mode NERO may keep follower pose feedback stale.
-                # Use SDK FK of live joints, then its configured task transform.
-                # The intermediate flange pose never leaves this adapter.
-                fk_result = call_safe("fk(leader_joint_angles)", lambda: self.robot.fk(joint_values))
-                fk_pose = self._float_list(as_list(fk_result.get("value")), 6) \
-                    if fk_result.get("ok") else None
-                if fk_pose is not None:
-                    raw["tcp_pose"] = call_safe(
-                        "get_flange2tcp_pose(fk_leader_joints)",
-                        lambda: self.robot.get_flange2tcp_pose(fk_pose),
-                    )
-                    raw["tcp_pose_source"] = "sdk_tcp_from_leader_fk"
+                joint_source = "leader"
+        # The SDK flange-pose CAN stream can freeze while joint feedback
+        # continues in MIT or Leader mode. SDK FK applies the same task offset
+        # to the measured joints in every mode, independent of the OSC solver.
+        fk = getattr(self.robot, "fk", None)
+        flange_to_tcp = getattr(self.robot, "get_flange2tcp_pose", None)
+        if joint_values is not None and callable(fk) and callable(flange_to_tcp):
+            flange = call_safe("fk(joint_angles)", lambda: fk(joint_values))
+            flange_pose = self._float_list(as_list(flange.get("value")), 6)
+            if flange_pose is not None:
+                tcp = call_safe("get_flange2tcp_pose", lambda: flange_to_tcp(flange_pose))
+                if self._float_list(as_list(tcp.get("value")), 6) is not None:
+                    raw["tcp_pose"] = tcp
+                    raw["tcp_pose_source"] = f"sdk_tcp_from_{joint_source}_fk"
         if "tcp_pose" not in raw:
-            raw["tcp_pose"] = call_safe("get_tcp_pose", self.robot.get_tcp_pose)
-            raw["tcp_pose_source"] = "sdk_tcp_from_follower_feedback"
+            if self._control_mode == "OSC_MIT" or joint_source == "leader":
+                raw["tcp_pose"] = {"ok": False, "error": "measured joint FK unavailable"}
+            else:
+                raw["tcp_pose"] = call_safe("get_tcp_pose", self.robot.get_tcp_pose)
+                raw["tcp_pose_source"] = "sdk_tcp_from_follower_feedback"
         return RobotState(
             timestamp=now_iso(),
             joint_angles_rad=joint_values,

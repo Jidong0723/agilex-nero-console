@@ -1129,94 +1129,158 @@
     ];
   }
 
+  const defaultWorkspaceView = { yaw: -.78, pitch: .60 };
+  const workspaceView = { ...defaultWorkspaceView };
+  const axisColors = ["#ff817a", "#59d9a2", "#78bdf0"];
   function drawWorkspace(osc) {
     if (!ctx || !canvas) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const tcp = osc?.diagnostics?.pink?.tcp || {};
-    const links = Array.isArray(tcp.link_positions_m) ? tcp.link_positions_m : [];
-    const currentPose = osc?.execution?.measured_tcp_pose || osc?.transport?.hardware_feedback?.tcp_pose || null;
-    const position = Array.isArray(currentPose?.position_m) && currentPose.position_m.length === 3 && currentPose.position_m.every((value) => Number.isFinite(Number(value)))
-      ? currentPose.position_m.map(Number)
-      : (Array.isArray(tcp.position_m) && tcp.position_m.length === 3 && tcp.position_m.every((value) => Number.isFinite(Number(value))) ? tcp.position_m.map(Number) : null);
-    const targetPose = osc?.command?.target_tcp || null;
-    const targetPosition = Array.isArray(targetPose?.position_m) && targetPose.position_m.length === 3 && targetPose.position_m.every((value) => Number.isFinite(Number(value)))
-      ? targetPose.position_m.map(Number) : null;
-    const targetRotation = rotationFromQuat(targetPose?.orientation_xyzw);
+    const { width, height } = canvas;
+    ctx.clearRect(0, 0, width, height);
+    const hardware = osc?.transport?.hardware_feedback || {};
+    const shadow = osc?.session?.state === "ACTIVE" && osc.session.execution_mode === "shadow";
+    const simulated = osc?.diagnostics?.pink?.tcp || {};
+    const actual = shadow ? (osc.execution?.measured_tcp_pose || simulated) : hardware.tcp_pose;
+    const validPoint = point => Array.isArray(point) && point.length === 3 && point.every(Number.isFinite);
+    const position = validPoint(actual?.position_m) ? actual.position_m : null;
+    const target = osc?.command?.target_tcp;
+    const links = (shadow ? simulated.link_positions_m : hardware.link_positions_m) || [];
     const workspace = osc?.workspace || {};
-    const min = Array.isArray(workspace.min_xyz_m) ? workspace.min_xyz_m.map(Number) : [-0.45, -0.15, -0.02];
-    const max = Array.isArray(workspace.max_xyz_m) ? workspace.max_xyz_m.map(Number) : [0.45, 0.60, 0.70];
-    const minZ = Number.isFinite(Number(workspace.min_tcp_z_m)) ? Number(workspace.min_tcp_z_m) : min[2];
-    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - minZ, 0.1);
-    const scale = Math.min(canvas.width, canvas.height) * 0.72 / span;
-    const project = ([x, y, z]) => ({
-      x: canvas.width * 0.53 + (Number(x) - Number(y)) * scale * 0.72,
-      y: canvas.height * 0.84 - (Number(z) - minZ) * scale * 0.88 - (Number(x) + Number(y)) * scale * 0.28,
-    });
-    const line = (a, b, color, width = 1, dash = []) => {
-      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash);
+    const min = workspace.min_xyz_m || [-.45, -.15, 0];
+    const max = workspace.max_xyz_m || [.45, .60, .70];
+    const floor = workspace.min_tcp_z_m ?? min[2];
+    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - floor, .1);
+    const distance = span * 2.6;
+    const focal = Math.min(width, height) * 1.75;
+    const cy = Math.cos(workspaceView.yaw), sy = Math.sin(workspaceView.yaw);
+    const cp = Math.cos(workspaceView.pitch), sp = Math.sin(workspaceView.pitch);
+    const project = ([x, y, z]) => {
+      const horizontal = cy * x + sy * y;
+      const away = -sy * x + cy * y;
+      const elevation = z - floor - .23 * span;
+      const depth = distance + cp * away - sp * elevation;
+      const scale = focal / Math.max(depth, .25 * distance);
+      return { x: width / 2 + scale * horizontal, y: height * .50 - scale * (sp * away + cp * elevation), depth, scale };
+    };
+    const line = (a, b, color, thickness = 1, dash = []) => {
+      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = thickness; ctx.lineCap = "round"; ctx.setLineDash(dash);
       ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); ctx.restore();
     };
-    const polygon = (points, fill, stroke) => {
-      ctx.save(); ctx.beginPath(); points.forEach((point, index) => index ? ctx.lineTo(point.x, point.y) : ctx.moveTo(point.x, point.y));
-      ctx.closePath(); ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); ctx.restore();
+    const label = (name, point, color, dx = 0, dy = 0) => {
+      ctx.save(); ctx.font = "bold 12px Consolas, monospace";
+      ctx.lineWidth = 3; ctx.strokeStyle = "#091113"; ctx.fillStyle = color;
+      ctx.strokeText(name, point.x + dx, point.y + dy);
+      ctx.fillText(name, point.x + dx, point.y + dy); ctx.restore();
     };
-    const plane = [[min[0], min[1], minZ], [max[0], min[1], minZ], [max[0], max[1], minZ], [min[0], max[1], minZ]].map(project);
-    polygon(plane, "rgba(111, 150, 158, .12)", "rgba(126, 171, 177, .55)");
-    for (let i = 1; i < 5; i += 1) {
-      const x = min[0] + (max[0] - min[0]) * i / 5;
-      const y = min[1] + (max[1] - min[1]) * i / 5;
-      line(project([x, min[1], minZ]), project([x, max[1], minZ]), "rgba(126,171,177,.18)");
-      line(project([min[0], y, minZ]), project([max[0], y, minZ]), "rgba(126,171,177,.18)");
-    }
-    const origin = project([0, 0, minZ]);
-    line(origin, project([0.08, 0, minZ]), "#ff817a", 2);
-    line(origin, project([0, 0.08, minZ]), "#59d9a2", 2);
-    line(origin, project([0, 0, minZ + 0.08]), "#78bdf0", 2);
-    ctx.save(); ctx.font = "11px ui-monospace, Consolas, monospace"; ctx.fillStyle = "#8ba09e"; ctx.fillText(`最低高度面  Z=${minZ.toFixed(3)} m`, 16, 22); ctx.restore();
-    for (let index = 1; index < links.length; index += 1) line(project(links[index - 1]), project(links[index]), index === links.length - 1 ? "#e7eef3" : "#71878b", index === links.length - 1 ? 6 : 5);
-    if (targetPosition) {
-      const targetCenter = project(targetPosition);
-      if (position) line(project(position), targetCenter, "rgba(240, 197, 106, .85)", 2, [7, 5]);
-      ctx.save();
-      ctx.strokeStyle = "#f0c56a";
-      ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(targetCenter.x, targetCenter.y, 10, 0, Math.PI * 2); ctx.stroke();
-      ctx.font = "bold 11px ui-monospace, Consolas, monospace";
-      ctx.fillStyle = "#f0c56a";
-      ctx.fillText("T_target", targetCenter.x + 13, targetCenter.y + 15);
+    const dot = (p, radius, fill, outline) => {
+      ctx.save(); ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (outline) { ctx.strokeStyle = outline; ctx.lineWidth = 2; ctx.stroke(); }
       ctx.restore();
-      if (targetRotation) {
-        const targetAxisColors = ["#ff817a", "#59d9a2", "#78bdf0"];
-        for (let axis = 0; axis < 3; axis += 1) {
-          const endpoint = [
-            targetPosition[0] + Number(targetRotation[0][axis]) * 0.07,
-            targetPosition[1] + Number(targetRotation[1][axis]) * 0.07,
-            targetPosition[2] + Number(targetRotation[2][axis]) * 0.07,
-          ];
-          line(targetCenter, project(endpoint), targetAxisColors[axis], 2, [6, 4]);
+    };
+
+    const ground = [[min[0], min[1], floor], [max[0], min[1], floor], [max[0], max[1], floor], [min[0], max[1], floor]].map(project);
+    ctx.beginPath();
+    ground.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.closePath(); ctx.fillStyle = "#132327"; ctx.fill();
+    for (let i = 0; i <= 8; i++) {
+      const x = min[0] + (max[0] - min[0]) * i / 8;
+      const y = min[1] + (max[1] - min[1]) * i / 8;
+      line(project([x, min[1], floor]), project([x, max[1], floor]), "#365257");
+      line(project([min[0], y, floor]), project([max[0], y, floor]), "#365257");
+    }
+    const origin = [0, 0, floor];
+    for (let i = 0; i < 3; i++) {
+      const end = origin.map((v, j) => v + (i === j ? .11 : 0));
+      line(project(origin), project(end), axisColors[i], 2);
+      label("XYZ"[i], project(end), axisColors[i], 5, -4);
+    }
+
+    const points = links.map(p => validPoint(p) ? project(p) : null);
+    const objects = [];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (!a || !b) continue;
+      const tool = i === 8;
+      const weight = Math.max(5, .035 * (a.scale + b.scale) / 2) * (tool ? .55 : 1);
+      objects.push({ depth: (a.depth + b.depth) / 2, draw: () => {
+        line(a, b, "#071012", weight + 4);
+        line(a, b, tool ? "#a1b9bb" : "#4d888c", weight);
+        line({ x: a.x - 1, y: a.y - 2 }, { x: b.x - 1, y: b.y - 2 },
+          tool ? "#d6e3e1" : "#94c8c6", weight * .33);
+      } });
+    }
+    for (let i = 1; i <= 7 && i < points.length; i++) {
+      const p = points[i], center = links[i], axes = hardware.joint_axes?.[i - 1];
+      if (!p) continue;
+      objects.push({ depth: p.depth - .001, draw: () => {
+        dot(p, Math.max(4, .013 * p.scale), "#203b40", "#a9d3cf");
+        if (!shadow && axes?.length === 2 && axes.every(validPoint)) {
+          const ring = Array.from({ length: 21 }, (_, step) => {
+            const angle = step * Math.PI / 10;
+            return project(center.map((v, j) => v + .027 * (Math.cos(angle) * axes[0][j] + Math.sin(angle) * axes[1][j])));
+          });
+          for (let j = 1; j < ring.length; j++) line(ring[j - 1], ring[j], "#72bab8", 1.5);
         }
-      }
+      } });
     }
-    ctx.save();
-    ctx.font = "11px ui-monospace, Consolas, monospace";
-    ctx.fillStyle = "#8ba09e";
-    ctx.fillText("\u25cf \u5b9e\u9645 TCP", 16, canvas.height - 28);
-    ctx.fillStyle = "#f0c56a";
-    ctx.fillText("\u25cb \u76ee\u6807 T_ref", 16, canvas.height - 12);
-    ctx.restore();
-    if (!position) return;
-    const center = project(position);
-    ctx.save(); ctx.fillStyle = "#59d9a2"; ctx.beginPath(); ctx.arc(center.x, center.y, 8, 0, Math.PI * 2); ctx.fill(); ctx.font = "11px ui-monospace, Consolas, monospace"; ctx.fillStyle = "#e7eef3"; ctx.fillText("TCP", center.x + 12, center.y - 10); ctx.restore();
-    const rotation = rotationFromQuat(currentPose?.orientation_xyzw) || (Array.isArray(tcp.rotation) && tcp.rotation.length === 3 ? tcp.rotation : null);
-    const axisColors = ["#ff817a", "#59d9a2", "#78bdf0"];
-    const axisNames = ["X", "Y", "Z"];
-    if (rotation && rotation.every(row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))) {
-      for (let axis = 0; axis < 3; axis += 1) {
-        const endpoint = [position[0] + Number(rotation[0][axis]) * 0.07, position[1] + Number(rotation[1][axis]) * 0.07, position[2] + Number(rotation[2][axis]) * 0.07];
-        const projected = project(endpoint); line(center, projected, axisColors[axis], 3);
-        ctx.save(); ctx.font = "bold 11px ui-monospace, Consolas, monospace"; ctx.fillStyle = axisColors[axis]; ctx.fillText(axisNames[axis], projected.x + 4, projected.y - 4); ctx.restore();
-      }
+    objects.sort((a, b) => b.depth - a.depth).forEach(object => object.draw());
+
+    // Some NERO joint pairs share a center. Label each member without moving its geometry.
+    for (let i = 1; i <= 7 && i < points.length; i++) {
+      const p = points[i], prior = points[i - 1];
+      if (!p) continue;
+      const overlap = prior && Math.hypot(p.x - prior.x, p.y - prior.y) < 10;
+      label(`J${i}`, p, "#c3dddc", overlap ? -24 : 10, overlap ? 16 : -9);
     }
+
+    const drawPose = (pose, solid) => {
+      if (!validPoint(pose?.position_m)) return;
+      const p = project(pose.position_m);
+      const color = solid ? "#59d9a2" : "#f0c56a";
+      dot(p, solid ? 7 : 9, solid ? color : null, solid ? "#132327" : color);
+      const rotation = rotationFromQuat(pose.orientation_xyzw) || (shadow ? pose.rotation : null);
+      if (rotation) axisColors.forEach((axisColor, i) => {
+        const end = pose.position_m.map((value, j) => value + .055 * rotation[j][i]);
+        line(p, project(end), axisColor, 2, solid ? [] : [4, 3]);
+      });
+      label(solid ? "TCP" : "目标", p, color, 10, solid ? 18 : -11);
+    };
+    if (position && validPoint(target?.position_m)) line(project(position), project(target.position_m), "#8b7950", 1, [4, 4]);
+    drawPose(actual, true);
+    drawPose(target, false);
+    if (!position) label("等待实测位姿", { x: 16, y: height - 18 }, "#9fb6b3");
+  }
+
+  function bindWorkspaceView() {
+    if (!canvas) return;
+    let drag = null;
+    const orbit = (dx, dy) => {
+      workspaceView.yaw = (workspaceView.yaw + dx) % (2 * Math.PI);
+      workspaceView.pitch = (workspaceView.pitch + dy) % (2 * Math.PI);
+      drawWorkspace(state.osc);
+    };
+    canvas.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener("pointermove", event => {
+      if (drag?.id !== event.pointerId) return;
+      orbit((event.clientX - drag.x) * .009, (event.clientY - drag.y) * .009);
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    });
+    canvas.addEventListener("lostpointercapture", () => { drag = null; });
+    canvas.addEventListener("dblclick", () => {
+      Object.assign(workspaceView, defaultWorkspaceView);
+      drawWorkspace(state.osc);
+    });
+    canvas.addEventListener("keydown", event => {
+      const change = { ArrowLeft: [-.14, 0], ArrowRight: [.14, 0], ArrowUp: [0, .14], ArrowDown: [0, -.14] }[event.key];
+      if (change) {
+        event.preventDefault();
+        orbit(...change);
+      }
+    });
   }
 
   function render() {
@@ -1307,7 +1371,11 @@
     renderCpvProfile();
     const hardwareSource = hardwareFeedback.tcp_source || "none";
     const feedbackAgeMs = Number.isFinite(hardwareFeedbackAge) ? hardwareFeedbackAge : executionFeedbackAge;
-    const feedbackSourceText = hardwareSource === "sdk_tcp_from_leader_fk" ? "SDK TCP · Leader FK" : hardwareSource === "sdk_tcp_from_follower_feedback" ? "SDK TCP · Follower" : "反馈未就绪";
+    const feedbackSourceText = {
+      sdk_tcp_from_leader_fk: "SDK TCP · Leader FK",
+      sdk_tcp_from_follower_fk: "SDK TCP · 实测关节 FK",
+      sdk_tcp_from_follower_feedback: "SDK TCP · Follower",
+    }[hardwareSource] || "反馈未就绪";
     badge("hardware-feedback-source", feedbackSourceText, hardwarePose ? "ok" : "neutral");
     const feedbackNote = $("hardware-feedback-note");
     if (feedbackNote) feedbackNote.textContent = Number.isFinite(feedbackAgeMs)
@@ -1727,6 +1795,7 @@
     return "";
   }
 
+  bindWorkspaceView();
   attachStick("xy");
   for (const key of impedanceGainKeys) {
     $(`impedance-${key}`).oninput = () => editedImpedanceGains.add(key);

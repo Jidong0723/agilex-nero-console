@@ -325,3 +325,4 @@
 @media(max-width:720px){.unified-inference .inference-help-cards{grid-template-columns:1fr}}
 @media(max-width:1180px){.unified-inference .inference-settings-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:720px){.unified-inference .inference-settings-grid,.unified-inference .inference-live-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.unified-inference .inference-address{grid-column:1/-1}.unified-inference .inference-settings-footer{align-items:stretch;flex-direction:column}.unified-inference .pi05-adapter-actions{flex-wrap:wrap}.unified-inference .pi05-adapter-actions .button{flex:1}.unified-inference .pi05-adapter-row{grid-template-columns:1fr}}
+.workspace-panel canvas{touch-action:none;cursor:grab}.workspace-panel canvas:active{cursor:grabbing}.workspace-panel canvas:focus-visible{outline:2px solid var(--blue);outline-offset:2px}

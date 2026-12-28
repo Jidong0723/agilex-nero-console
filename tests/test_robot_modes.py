@@ -501,6 +501,21 @@ class RobotModeTests(unittest.TestCase):
         self.assertEqual(state.raw["tcp_pose_source"], "sdk_tcp_from_leader_fk")
         self.assertNotIn("flange_pose", state.to_dict())
 
+    def test_mit_and_hold_use_follower_joint_fk_with_frozen_pose_feedback(self) -> None:
+        robot, sdk = self.make_robot()
+        sdk.get_tcp_pose = lambda: self.fail("cached flange pose must not be used")
+        robot._control_mode = "OSC_MIT"
+        sdk.follower_values[0] = 0.3
+        tracking = robot.read_state()
+        sdk.follower_values[0] = 0.4
+        braking = robot.read_state()
+        robot._control_mode = "HOLD"
+        holding = robot.read_state()
+        self.assertAlmostEqual(tracking.tcp_pose[0], .31)
+        self.assertAlmostEqual(braking.tcp_pose[0], .41)
+        self.assertEqual(holding.tcp_pose, braking.tcp_pose)
+        self.assertEqual(holding.raw["tcp_pose_source"], "sdk_tcp_from_follower_fk")
+
     def test_task_tcp_offset_is_applied_to_each_sdk_instance(self) -> None:
         robot, sdk = self.make_robot()
         configured = robot._apply_task_tcp_offset()

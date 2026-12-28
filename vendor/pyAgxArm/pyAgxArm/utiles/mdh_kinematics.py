@@ -12,7 +12,7 @@ Internal FK uses **row-major 16-float** matrices (one list per 4×4) to avoid
 nested lists and cut allocations in the chain multiply.
 """
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from ..api.constants import ROBOT_MDH_PRESET
 from .tf import T16_to_pose6, matmul16_to
@@ -61,6 +61,8 @@ def get_mdh(robot: str) -> Tuple[MDH, ...]:
 def fk_from_mdh(
     mdh: List[MDH],
     joint_radians: List[float],
+    *,
+    joint_frames: Optional[List[List[float]]] = None,
 ) -> List[float]:
     """FK"""
     n = len(mdh)
@@ -79,5 +81,7 @@ def fk_from_mdh(
         _link_mdh_write_16(link, d_i, a_i, alpha, theta)
         matmul16_to(t_tmp, t_acc, link)
         t_acc, t_tmp = t_tmp, t_acc
+        if joint_frames is not None:
+            joint_frames.append(list(t_acc))
 
     return T16_to_pose6(t_acc)

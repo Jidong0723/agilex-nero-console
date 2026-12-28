@@ -480,6 +480,18 @@ class OperationalSpaceController:
             "last_error": sample.get("last_error"),
         }
 
+    def _measured_geometry(self, joints, *, include_links: bool = True) -> dict[str, Any]:
+        """Compute geometry from an already sampled joint vector, without CAN I/O."""
+        compute = getattr(self._transport_owner.backend, "feedback_geometry", None)
+        if callable(compute) and joints:
+            try:
+                geometry = compute(joints, include_links=include_links)
+            except (ValueError, TypeError, RuntimeError):
+                return {}
+            if isinstance(geometry, dict):
+                return geometry
+        return {}
+
     def read_osc_cpv_parameters(self) -> dict[str, Any]:
         """Compatibility facade for the hardware-maintenance diagnostic API."""
         profile = self.maintenance.read_cpv_parameters()
@@ -1760,20 +1772,29 @@ class OperationalSpaceController:
         tx_owner = self._transport_owner.diagnostics()
         cpv_mailbox = dict(tx_owner.get("cpv_mailbox") or {})
         hardware_robot = snapshot.get("robot") or (snapshot.get("control") or {}).get("robot") or {}
-        hardware_raw = hardware_robot.get("raw") if isinstance(hardware_robot, dict) else {}
+        if not isinstance(hardware_robot, dict):
+            hardware_robot = {}
+        hardware_raw = hardware_robot.get("raw") or {}
         osc_rx = self._osc_cached_feedback()
+        joint_source = (snapshot.get("control") or {}).get("joint_feedback_source")
+        leader = joint_source == "leader"
+        joints = (hardware_robot.get("joint_angles_rad") if leader else
+                  osc_rx.get("joint_angles_rad") or hardware_robot.get("joint_angles_rad"))
+        geometry = self._measured_geometry(joints)
         hardware_feedback = {
-            # Canonical task TCP from the SDK's configured transform. It is
-            # available at all times, including FREEDRIVE.
-            "tcp_pose": absolute_pose_from_sdk_rpy(hardware_robot.get("tcp_pose")) if isinstance(hardware_robot, dict) else None,
-            "tcp_source": hardware_raw.get("tcp_pose_source") if isinstance(hardware_raw, dict) else None,
-            "joint_angles_rad": osc_rx.get("joint_angles_rad") or (hardware_robot.get("joint_angles_rad") if isinstance(hardware_robot, dict) else None),
+            "tcp_pose": absolute_pose_from_sdk_rpy(geometry["tcp_pose"] if geometry else hardware_robot.get("tcp_pose")),
+            "link_positions_m": geometry.get("link_positions_m"),
+            "joint_axes": geometry.get("joint_axes"),
+            "tcp_source": (f"sdk_tcp_from_{'leader' if leader else 'follower'}_fk" if geometry else
+                           hardware_raw.get("tcp_pose_source")),
+            "joint_angles_rad": joints,
             "joint_velocity_rad_s": osc_rx.get("joint_velocity_rad_s"),
             "arm_status": hardware_robot.get("arm_status") if isinstance(hardware_robot, dict) else None,
             "arm_status_feedback": (snapshot.get("control") or {}).get("arm_status_feedback"),
-            "joint_feedback_source": (snapshot.get("control") or {}).get("joint_feedback_source"),
+            "joint_feedback_source": joint_source,
             "timestamp": hardware_robot.get("timestamp") if isinstance(hardware_robot, dict) else None,
-            "feedback_age_s": osc_rx.get("age_s", snapshot.get("status_age_s")),
+            "feedback_age_s": (snapshot.get("status_age_s") if leader else
+                               osc_rx.get("age_s", snapshot.get("status_age_s"))),
             "rx_revision": osc_rx.get("revision"),
             "rx_error": osc_rx.get("last_error"),
         }
@@ -1929,7 +1950,6 @@ class OperationalSpaceController:
             "pink": last_result.get("solver"),
             "applied_joint_velocity_rad_s": (servo.get("last_dispatched") or {}).get("velocity_rad_s"),
             "output_status": (servo.get("last_dispatched") or {}).get("status"),
-            "measured_tcp_pose": execution.get("measured_tcp_pose"),
             "target_tcp_pose": (servo.get("command") or {}).get("target_pose"),
             "gripper_target_width_m": gripper_target_width,
         }
@@ -1942,9 +1962,15 @@ class OperationalSpaceController:
         except Exception as exc:
             common["gripper_width_m"] = None
             common["gripper_feedback_error"] = f"{type(exc).__name__}: {exc}"
-        return [{
+        return [self._decorate_measured_sample(sample, common) for sample in samples]
+
+    def _decorate_measured_sample(self, sample: dict, common: dict) -> dict:
+        joints = sample.get("joints")
+        geometry = self._measured_geometry(joints, include_links=False)
+        pose = absolute_pose_from_sdk_rpy(geometry.get("tcp_pose"))
+        return {
             "feedback_revision": sample.get("revision"),
-            "joint_position_rad": sample.get("joints"),
+            "joint_position_rad": joints,
             "joint_velocity_rad_s": sample.get("velocities"),
             "feedback_monotonic_ns": sample.get("alignment_monotonic_ns"),
             "sdk_fresh_monotonic_ns": sample.get("fresh_received_at_monotonic_ns"),
@@ -1952,8 +1978,10 @@ class OperationalSpaceController:
             "joint_feedback_hz": sample.get("joint_feedback_hz"),
             "alignment_error_s": sample.get("alignment_error_s"),
             "latest_feedback_age_s": sample.get("latest_feedback_age_s"),
+            "measured_tcp_pose": pose,
+            "measured_tcp_source": "sdk_fk_from_sample_joints" if pose is not None else None,
             **common,
-        } for sample in samples]
+        }
 
     def osc_calibrate_readonly_hardware(self, sample_count: int = 50) -> dict[str, Any]:
         """Persist only the feedback-latency portion measurable without motion."""

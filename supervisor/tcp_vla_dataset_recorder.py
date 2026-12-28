@@ -527,7 +527,8 @@ class TcpVlaDatasetRecorder:
             measured_tcp_pose, target_tcp_pose = sample.get("measured_tcp_pose"), sample.get("target_tcp_pose")
             identifiers = {key: sample.get(key) for key in ("control_sample_id", "target_generation", "motion_epoch")}
             extras = {key: sample.get(key) for key in ("sdk_fresh_monotonic_ns", "sdk_joint_timestamp", "joint_feedback_hz", "alignment_error_s", "latest_feedback_age_s",
-                                                     "gripper_observed_monotonic_ns", "gripper_feedback_source", "gripper_feedback_error")}
+                                                     "gripper_observed_monotonic_ns", "gripper_feedback_source", "gripper_feedback_error",
+                                                     "measured_tcp_source")}
         else:
             osc = self.osc.state() or {}
             execution, transport = osc.get("execution") or {}, osc.get("transport") or {}
@@ -546,7 +547,7 @@ class TcpVlaDatasetRecorder:
             target_gripper = self._ratio(command.get("gripper_target_width_m"))
             if target_gripper is None:
                 target_gripper = self._ratio((osc.get("active_action") or {}).get("width_m"))
-            measured_tcp_pose = execution.get("measured_tcp_pose") or feedback.get("tcp_pose")
+            measured_tcp_pose = execution.get("measured_tcp_pose") if active["_shadow"] else feedback.get("tcp_pose")
             target_tcp_pose = command.get("target_tcp") or command.get("target_pose")
             identifiers = {"control_sample_id": execution.get("control_sample_id", execution.get("sample_id")),
                            "target_generation": execution.get("target_generation", command.get("target_generation")),
@@ -555,6 +556,8 @@ class TcpVlaDatasetRecorder:
         missing = [name for name, value in (("joint_position_rad", joints), ("joint_velocity_rad_s", velocities),
                                             ("feedback_monotonic_ns", feedback_ns), ("gripper_width_m", gripper))
                    if value is None]
+        if not active["_shadow"] and _pose_components(measured_tcp_pose) is None:
+            missing.append("measured_tcp_pose")
         if missing:
             active["_raw_robot_drops"] += 1
             active["rejected_samples"] += 1

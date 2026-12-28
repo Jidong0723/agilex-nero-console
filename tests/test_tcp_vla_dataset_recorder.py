@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 from scripts.validate_tcp_vla_episode import validate_episode
 from scripts.build_tcp_vla_training_view import build_training_view
 from supervisor.tcp_vla_dataset_recorder import TcpVlaDatasetRecorder
+from supervisor.control import OperationalSpaceController
 
 
 class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
@@ -201,11 +203,10 @@ class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
         self.assertIn("missing_required_raw_stream", result["quality"]["reasons"])
 
     def test_dataset_gripper_reads_receive_cache_when_status_is_missing(self):
-        import threading
-        from supervisor.control import OperationalSpaceController
         controller = object.__new__(OperationalSpaceController)
         controller._status_lock = threading.Lock()
         controller._status_cache = (time.monotonic(), {"gripper": {}})
+        controller._transport_owner = SimpleNamespace(backend=SimpleNamespace())
         controller._osc = SimpleNamespace(status=lambda: {})
         widths = iter([0.03, 0.08])
         controller._dataset_read_gripper = lambda: SimpleNamespace(width_m=next(widths))
@@ -224,6 +225,53 @@ class TcpVlaRawDatasetRecorderTests(unittest.TestCase):
         )
         self.assertEqual(fresh_perf, 1_240_000_000)
         self.assertAlmostEqual(age, 0.010, places=9)
+
+    def test_hardware_capture_uses_each_joint_sample_with_idle_solver_in_every_mode(self):
+        for source in ("web", "pico", "pi05"):
+            for output in ("cpv", "impedance"):
+                with self.subTest(source=source, output=output):
+                    broker = object.__new__(OperationalSpaceController)
+                    broker._status_lock = threading.Lock()
+                    broker._status_cache = None
+                    broker._osc = SimpleNamespace(status=lambda: {
+                        "execution_sample": {"measured_tcp_pose": None},
+                        "output_mode": output,
+                        "session": {"state": "ACTIVE", "input_source": source},
+                    })
+                    broker._transport_owner = SimpleNamespace(backend=SimpleNamespace(
+                        feedback_geometry=lambda joints, *, include_links: {
+                            "tcp_pose": [joints[0], 0, .3, 0, 0, 0],
+                        }))
+                    broker._dataset_read_gripper = lambda: {"width_m": .095}
+
+                    def samples(start_ns, values):
+                        return broker._decorate_osc_sensor_samples([
+                            {"revision": revision, "alignment_monotonic_ns": start_ns,
+                             "joints": [value] * 7, "velocities": [0.] * 7}
+                            for revision, value in values
+                        ])
+
+                    def drain(revision, wait_s=0.0, max_items=128):
+                        if revision == 100:
+                            return samples(time.perf_counter_ns(), [(101, .12), (102, .16)])
+                        time.sleep(.005)
+                        return []
+
+                    self.osc.sensor_sample = lambda target, wait: samples(target, [(100, .1)])[0]
+                    self.osc.sensor_samples_after = drain
+                    self.osc.state = lambda: {"session": {"state": "ACTIVE", "id": "test",
+                                                           "execution_mode": "hardware"}}
+                    self.osc.input_context = lambda: {"connected": True, "control_source": source,
+                                                       "session_id": "test", "execution_mode": "hardware",
+                                                       "output_mode": output}
+                    recorder = self.recorder()
+                    recorder.start({"task": "test", "description": "manual prompt", "control_source": source})
+                    time.sleep(.08)
+                    result = recorder.stop("completed")
+                    path = Path(result["episode_dir"]) / "raw/robot_states.jsonl"
+                    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual([row["measured_tcp_pose"]["position_m"][0] for row in rows], [.12, .16])
+                    self.assertTrue(all(row["measured_tcp_source"] == "sdk_fk_from_sample_joints" for row in rows))
 
     def test_start_rejects_incomplete_hardware_feedback_before_creating_episode(self):
         class IncompleteOsc:
