@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import math
+from functools import lru_cache
 from pathlib import Path
 
 
+@lru_cache(maxsize=1)
 def load_native(root: Path):
     path = root / "runtime" / "native_servo" / "_nero_native_servo.pyd"
     spec = importlib.util.spec_from_file_location("_nero_native_servo", path)

@@ -6,7 +6,8 @@ import unittest
 
 from motion.native_servo_owner import NativeServoOwner
 from motion.native_servo_shadow import load_native
-from supervisor.authority import HardwareTxOwner
+from supervisor.authority import ArmWriter, ControlSupervisor, HardwareTxOwner, ServoMode
+from supervisor.control import OperationalSpaceController
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,3 +138,30 @@ class NativeOwnerTests(unittest.TestCase):
         self.assertFalse(self.servo.hold_confirmed(2))
         self.assertTrue(self.servo.hold_confirmed(1))
         self.assertEqual(self.servo.status().state, self.n.State.HoldReady)
+
+    def test_production_controller_routes_then_fences_native_tracking(self):
+        controller = OperationalSpaceController.__new__(OperationalSpaceController)
+        controller._transport_owner = self.owner
+        controller._native_tracking = None
+        controller._native_tracking_lock = threading.RLock()
+        controller.supervisor = ControlSupervisor()
+        controller.supervisor.transition(ArmWriter.SERVO, ServoMode.TRACKING, "test", advance_epoch=True)
+        self.addCleanup(controller._stop_native_tracking)
+        entry = {**self.context(5), "joint_target_rad": [0.] * 7, "joint_velocity_rad_s": [.05] * 7,
+                 "cpv_reference": {"reference_id": "track-1", "lower_rad": [-2.] * 7, "upper_rad": [2.] * 7},
+                 "published_perf_ns": time.perf_counter_ns(),
+                 "native_sample": {"hz": 100, "q": [0.] * 7, "dq": [0.] * 7, "tau": [0.] * 7,
+                                   "received_ns": time.monotonic_ns(), "speed": [1.] * 7,
+                                   "acceleration": [10.] * 7, "margin": [.02] * 7}}
+        result = controller.publish_servo_position(entry, "session", 1)
+        self.assertEqual(result["status"], "native_pending")
+        deadline = time.perf_counter() + .25
+        while not self.backend.calls and time.perf_counter() < deadline:
+            time.sleep(.001)
+        self.assertTrue(self.backend.calls)
+        self.assertEqual(self.backend.calls[0][0], "cpv")
+        controller._stop_native_tracking(1)
+        before = len(self.backend.calls)
+        time.sleep(.04)
+        self.assertEqual(len(self.backend.calls), before)
+        self.assertEqual(self.owner.cpv_diagnostics()["cpv_reference"]["reference_id"], "track-1")

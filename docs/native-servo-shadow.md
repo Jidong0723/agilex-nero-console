@@ -1,6 +1,6 @@
 # 方案 B 的原生 Servo 验证
 
-原生核心和 Python 转接通过现有 `HardwareTxOwner` 的发送代码运行。Shadow 用模拟 SDK 验证发送路径，支持模拟数据和真机 HOLD 的只读反馈。当前 Web、PICO 和 π₀.₅ 的生产会话入口仍走原有 Python Servo。
+原生核心和 Python 转接通过现有 `HardwareTxOwner` 的发送代码运行。Shadow 用模拟 SDK 验证发送路径，支持模拟数据和真机 HOLD 的只读反馈。生产服务在启动时读取环境变量 `NERO_NATIVE_SERVO_TRACKING=1` 或 `config/osc.json` 中的 `runtime.native_servo_tracking: true` 来启用原生 Tracking，Web、PICO 和 π₀.₅ 继续经现有 OSC 会话入口。
 
 ## 构建和验证
 
@@ -20,4 +20,8 @@
 - 普通运动和制动参考均使用有界缓冲。原生普通运动不得替换待发的 Python 或制动参考。部分发送失败会影响本 epoch 的继续发送。制动还需完整批次提交、静止反馈和外部 HOLD 回读确认。
 - Shadow 的 SDK 耗时包括 Python 发送路径和模拟 SDK 调用。真机反馈模式仍经过 HTTP 缓存，周期和反馈年龄以各自的时间基准统计。针对此路径获得的 SEND 样本数和耗时仅适用于离线验证。
 
-生产接入还需要由会话管理器为每个 epoch 建立并关闭原生转接，发布同一控制采样的关节反馈及 SDK 空间重力，独占选用原生输出，并把最终 BRAKING/HOLD 回读交给原有硬件状态机。完成这部分后再测真机运动的批次间隔与反馈年龄。
+## 真机接入
+
+启用后，OSC 进入 RUNNING 时创建原生转接并提交同一轮控制采样的关节反馈、目标和 SDK 空间重力。接收时间取该组关节和电机缓存中最旧的时间戳。进入停止或切换 epoch 时撤销转接，原有 Python 安全路径接续最后一批完整发送的参考，负责制动、模式切换和 HOLD 确认。重力平衡实验沿用专用入口。
+
+仅在控制台显示 `HOLD / NORMAL / IDLE` 且已完成现场确认后启用真机试跑。会话切入前检查原生扩展可加载。试验可通过服务端 `osc_send_timing` 的 `native_servo_reference` 字段识别原生批次。发送诊断中的 `native_servo` 提供当前 epoch 的拍数、跳拍、确认数和核心耗时。

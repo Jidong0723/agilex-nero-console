@@ -194,6 +194,8 @@ class OperationalSpaceController:
         self._authority_epoch_lock = threading.RLock()
         self._status_lock = threading.Lock()
         self._transport_owner = HardwareTxOwner(backend)
+        self._native_tracking = None
+        self._native_tracking_lock = threading.RLock()
         self._transport_reset_lock = threading.Lock()
         self._transport_reset_scheduled = False
         self._hardware_transport_available = True
@@ -299,6 +301,7 @@ class OperationalSpaceController:
             # even if it is waiting behind another transport call.
             expected_epoch = None
             if advance_epoch:
+                self._stop_native_tracking()
                 expected_epoch = self.supervisor.snapshot().epoch + 1
                 self._transport_owner.advance_epoch(
                     expected_epoch,
@@ -894,10 +897,54 @@ class OperationalSpaceController:
         if state.writer is not ArmWriter.SERVO or state.epoch != int(epoch):
             return False
         self._set_authority(ArmWriter.SERVO, ServoMode.STOPPING, f"osc stopping {session_id}: {reason}")
+        self._stop_native_tracking(epoch)
         return True
 
     def servo_can_write(self, session_id: str, epoch: int) -> bool:
         return self.supervisor.allows_servo(session_id, epoch)
+
+    def _stop_native_tracking(self, epoch=None):
+        if getattr(self, "_native_tracking", None) is None:
+            return
+        with self._native_tracking_lock:
+            segment = self._native_tracking
+            if segment is not None and (epoch is None or segment.link.epoch == int(epoch)):
+                self._native_tracking = None
+                segment.close()
+
+    def _publish_native_tracking(self, command, session_id, epoch):
+        from motion.native_servo_owner import NativeTrackingSession
+        from motion.native_servo_shadow import load_native
+
+        def authorized():
+            state = self.supervisor.snapshot()
+            return state.servo_mode is ServoMode.TRACKING and self.supervisor.allows_servo(session_id, epoch)
+
+        if not authorized():
+            raise ServoWriteRevoked("native tracking requires the active TRACKING authority")
+        with self._native_tracking_lock:
+            if not authorized():
+                raise ServoWriteRevoked("native tracking authority changed before publication")
+            segment = self._native_tracking
+            if segment is None:
+                native = load_native(Path(__file__).resolve().parents[1])
+                limits = native.Limits()
+                sample = command["native_sample"]
+                mit = command.get("output_mode") == "impedance"
+                bounds = command["impedance_command"]["reference_limits"] if mit else command["cpv_reference"]
+                limits.lower, limits.upper = bounds["lower_rad"], bounds["upper_rad"]
+                limits.speed, limits.acceleration, limits.margin = sample["speed"], sample["acceleration"], sample["margin"]
+                limits.torque = sample.get("torque_limits", [1.] * 7)
+                limits.slew = sample.get("torque_slew", [1.] * 7)
+                limits.model_error = float(sample.get("model_error", .02))
+                self._native_tracking = segment = NativeTrackingSession(
+                    native, self._transport_owner, hz=sample["hz"], limits=limits, epoch=epoch,
+                    mode=native.Mode.Mit if mit else native.Mode.Cpv, authorized=authorized,
+                    on_fault=lambda reason: self.trigger_safety_fault(f"native tracking epoch {epoch}: {reason}")
+                    if authorized() else None)
+            if segment.link.epoch != epoch:
+                raise ServoWriteRevoked("native session belongs to another hardware epoch")
+            return segment.publish(command)
 
     def publish_servo_position(self, command: dict[str, Any], session_id: str, epoch: int) -> dict[str, Any]:
         """Publish one CPV target without waiting for SDK/CAN completion."""
@@ -910,11 +957,21 @@ class OperationalSpaceController:
             raise ValueError("servo position must contain seven finite values")
         if not guard():
             raise ServoWriteRevoked("SERVO write authority was revoked before transport dispatch")
+        if command.get("native_sample") is not None:
+            return self._publish_native_tracking(command, session_id, epoch)
+        self._stop_native_tracking(epoch)
         return self._transport_owner.publish_cpv({**command, "joint_target_rad": values, "epoch": epoch}, execute_guard=guard)
 
     def servo_transport_diagnostics(self) -> dict[str, Any]:
         """Read the latest CPV send result without touching SDK/CAN."""
         cpv = self._transport_owner.cpv_diagnostics()
+        cpv["native_servo_enabled"] = bool(getattr(getattr(self._osc, "_servo", None), "native_tracking_enabled", False))
+        segment = getattr(self, "_native_tracking", None)
+        if segment is not None:
+            native = segment.servo.status()
+            cpv["native_servo"] = {"epoch": native.epoch, "state": str(native.state), "reason": str(native.reason),
+                                   "ticks": native.ticks, "skipped": native.skipped,
+                                   "acknowledged": native.acknowledged, "max_work_ns": native.max_work_ns}
         active = (self._transport_owner.diagnostics().get("active") or {})
         timeout_s = float(self.robot.config.get("control_service", {}).get(
             "servo_position_dispatch_timeout_s",
@@ -1079,6 +1136,7 @@ class OperationalSpaceController:
 
     def close(self) -> dict[str, Any]:
         self._running.clear()
+        self._stop_native_tracking()
         self._osc_diagnostics_stop.set()
         self._osc.close()
         if self._osc_diagnostics_thread is not None and self._osc_diagnostics_thread is not threading.current_thread():

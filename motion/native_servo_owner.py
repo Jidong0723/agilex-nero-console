@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 
 
@@ -81,7 +82,7 @@ class NativeServoOwner:
                 }
             else:
                 limits = {"lower_rad": list(self.limits.lower), "upper_rad": list(self.limits.upper)}
-                command["cpv_reference"] = limits
+                command["cpv_reference"] = {**context.get("cpv_reference", {}), **limits}
             receipt = self.owner.publish_native_reference(
                 command, expires_perf_ns=frame.expires_ns, feedback_perf_ns=frame.feedback_stamp_ns,
                 feedback_ttl_ns=self.limits.feedback_ttl_ns, execute_guard=self.authorized)
@@ -91,3 +92,79 @@ class NativeServoOwner:
                     "native_expires_ns": frame.expires_ns, "native_feedback_stamp_ns": frame.feedback_stamp_ns}
         finally:
             self.servo.acknowledge(self.epoch, frame.sequence, sent)
+
+
+class NativeTrackingSession:
+    """One tracking segment within a hardware authority epoch."""
+
+    def __init__(self, native, owner, *, hz, limits, epoch, mode, authorized, on_fault=None):
+        self.stop = threading.Event()
+        self.error = None
+        self.context = None
+        self.previous_context = None
+        self.feedback_stamp = 0
+        self.gravity_stamp = 0
+        self.authorized = authorized
+        self.on_fault = on_fault
+        self.servo = native.Servo(hz, limits)
+        self.link = NativeServoOwner(native, self.servo, owner, limits, epoch, mode,
+                                     lambda: not self.stop.is_set() and authorized())
+        self.servo.start()
+        if not self.servo.arm(epoch, mode):
+            self.servo.close()
+            raise RuntimeError("could not arm native tracking for the hardware epoch")
+        self.thread = threading.Thread(target=self._relay, name="nero-native-hardware-relay", daemon=True)
+        self.thread.start()
+
+    def _context(self, generation):
+        for command in (self.context, self.previous_context):
+            if command is not None and command.get("target_generation") == generation:
+                return command
+        return None
+
+    def _relay(self):
+        try:
+            while not self.stop.is_set():
+                result = self.link.relay_once(self._context)
+                status = self.servo.status()
+                if not self.stop.is_set() and (status.state == self.link.native.State.Fault
+                                                or (result and result["status"] != "sent")):
+                    raise RuntimeError(f"native hardware relay stopped: {result or status.reason}")
+        except Exception as exc:
+            notify = not self.stop.is_set() and self.authorized()
+            if notify:
+                self.error = exc
+            self.stop.set()
+            self.servo.revoke(self.link.epoch)
+            if notify and self.on_fault is not None:
+                self.on_fault(str(exc))
+
+    def publish(self, command):
+        if self.stop.is_set() or self.error is not None:
+            raise RuntimeError(f"native tracking unavailable: {self.error}")
+        sample = command["native_sample"]
+        if sample["received_ns"] > self.feedback_stamp:
+            if not self.link.feedback(q=sample["q"], dq=sample["dq"], torque=sample["tau"],
+                                      received_monotonic_ns=sample["received_ns"]):
+                raise RuntimeError("native tracking rejected measured feedback")
+            self.feedback_stamp = sample["received_ns"]
+        if self.link.mode == self.link.native.Mode.Mit:
+            gravity = command["impedance_command"]
+            stamp = gravity["gravity_computed_monotonic_ns"]
+            if stamp > self.gravity_stamp:
+                if not self.link.gravity(model_q=sample["gravity_model_q"], torque_sdk=gravity["tau_ff_nm"],
+                                         computed_monotonic_ns=stamp):
+                    raise RuntimeError("native tracking rejected MIT gravity")
+                self.gravity_stamp = stamp
+        if self.context is None or self.context["target_generation"] != command["target_generation"]:
+            self.previous_context = self.context
+        self.context = command
+        if not self.link.target(q=command["joint_target_rad"], dq=command["joint_velocity_rad_s"],
+                                generation=command["target_generation"], created_perf_ns=command["published_perf_ns"]):
+            raise RuntimeError(f"native tracking rejected planner target: {self.servo.status().reason}")
+        return {"status": "native_pending", "motion_epoch": self.link.epoch}
+
+    def close(self):
+        self.stop.set()
+        self.servo.revoke(self.link.epoch)
+        self.servo.close()

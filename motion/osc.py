@@ -1065,6 +1065,9 @@ class _OperationalSpaceServo:
         self.output_selection = OutputSelection(project_root)
         self.impedance_output = None
         self.limits, self.runtime = config.get("limits", {}), config.get("runtime", {})
+        self.native_tracking_enabled = (
+            self.runtime.get("native_servo_tracking") is True or os.environ.get("NERO_NATIVE_SERVO_TRACKING") == "1"
+        )
         self.workspace_override = None
         self.workspace_settings_error = None
         self._validate_tuning_config()
@@ -1483,6 +1486,10 @@ class _OperationalSpaceServo:
                 raise PermissionError("OSC session is owned by another client")
             if active:
                 return self.status()
+            if execution_mode == "hardware" and getattr(self, "native_tracking_enabled", False) and not gravity_balance:
+                from motion.native_servo_shadow import load_native
+                root = Path(__file__).resolve().parents[1]
+                load_native(root)
             self.last_error = None
             self.session = {"state": "STARTING", "session_id": None, "client_id": client_id, "execution_mode": execution_mode, "sequence": 0}
             self._bump_state()
@@ -2635,6 +2642,28 @@ class _OperationalSpaceServo:
                 else:
                     if marks is not None:
                         marks["publish_begin"] = time.perf_counter_ns()
+                    if (getattr(self, "native_tracking_enabled", False) and state == "RUNNING"
+                            and gate_ok and not session.get("gravity_balance")):
+                        motors = (feedback or {}).get("motor_feedback") or []
+                        stamps = [(feedback or {}).get("fresh_received_at_monotonic_ns"),
+                                  *(m.get("fresh_received_monotonic_ns") for m in motors)]
+                        if len(motors) != 7 or not all(type(stamp) is int and stamp > 0 for stamp in stamps):
+                            raise RuntimeError("native tracking requires timestamped seven-joint motor feedback")
+                        output_fields["native_sample"] = {
+                            "q": list(measured_q), "dq": list(feedback["velocities"]),
+                            "tau": [m["torque_nm"] for m in motors], "received_ns": min(stamps),
+                            "hz": int(self.runtime.get("control_hz", 100)),
+                            "margin": list(data["fixed_margin_rad"]),
+                            "speed": list(data["speed_rad_s"]),
+                            "acceleration": list(data["acceleration_rad_s2"]),
+                        }
+                        if self.impedance_output:
+                            output_fields["native_sample"].update(
+                                gravity_model_q=mit["gravity_model_q_rad"],
+                                torque_limits=self.impedance_output.gravity_config["torque_limit_nm"],
+                                torque_slew=self.impedance_output.gravity_config["torque_slew_nm_s"],
+                                model_error=self.impedance_output.gravity_config["max_q_feedback_model_error_rad"],
+                            )
                     publication = self._publish_joint_reference(
                         session, epoch, list(position_target), list(final_velocity), gate_ok=gate_ok,
                         control_sample_id=sample_id, target_generation=target_generation, gate_limited=gate_limited,

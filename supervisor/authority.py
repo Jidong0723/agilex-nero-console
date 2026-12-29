@@ -619,7 +619,7 @@ class HardwareTxOwner:
 
                 def mit_guard():
                     nonlocal batch_started
-                    if callable(guard) and not guard():
+                    if callable(guard) and (native is None or not batch_started) and not guard():
                         return False
                     with self._epoch_lock, self._cpv_lock:
                         if epoch != self._epoch or self._pending_epoch is not None or self._exclusive_category is not None:
@@ -672,6 +672,7 @@ class HardwareTxOwner:
             if self.servo_timing_trace is not None:
                 self.servo_timing_trace({
                     "record_type": "osc_send_timing",
+                    "native_servo_reference": native is not None,
                     "control_sample_id": entry.get("control_sample_id"),
                     "motion_epoch": entry["epoch"],
                     "mailbox_revision": revision,
@@ -684,11 +685,29 @@ class HardwareTxOwner:
                     "sdk_return_perf_ns": finished_perf_ns,
                     "joint_call_spans_perf_ns": result.get("joint_call_spans_perf_ns"),
                 })
+            if native is not None and output_mode == "cpv" and "reference_id" in entry["cpv_reference"]:
+                from motion.osc_cpv_reference import CpvReference
+                self._cpv_reference = self._cpv_reference or CpvReference()
+                dt = (started_perf_ns - self._cpv_last_started_perf_ns) / 1e9 if previous_velocity is not None else 0
+                cpv_candidate = {"position_rad": list(values), "velocity_rad_s": list(velocity),
+                                 "started_perf_ns": started_perf_ns, "epoch": int(entry["epoch"]),
+                                 "reference_id": entry["cpv_reference"]["reference_id"], "dt_s": dt,
+                                 "acceleration_rad_s2": [(v - before) / dt for v, before in
+                                                         zip(velocity, previous_velocity)] if dt > 0 else [0.] * 7,
+                                 "limited": False}
             if cpv_candidate is not None:
                 self._cpv_reference.commit(cpv_candidate)
                 result["cpv_reference"] = self._cpv_reference.snapshot()
             else:
                 self._cpv_reference = None
+            if native is not None and output_mode == "impedance":
+                from motion.osc_impedance_reference import ImpedanceReference
+                self._impedance_reference = self._impedance_reference or ImpedanceReference()
+                action = command["reference_action"]
+                reference_candidate = {"position_rad": list(values), "velocity_rad_s": list(velocity),
+                                       "started_perf_ns": started_perf_ns, "epoch": int(entry["epoch"]),
+                                       "token": [int(entry["epoch"]), int(entry["target_generation"]), action],
+                                       "action": action, "limited": False, "dt_s": 0.0}
             if reference_candidate is not None:
                 self._impedance_reference.commit(reference_candidate)
                 result["impedance_reference"] = self._impedance_reference.snapshot()

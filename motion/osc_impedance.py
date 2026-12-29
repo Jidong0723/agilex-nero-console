@@ -97,6 +97,7 @@ class ImpedanceOutput:
             "gravity_computed_monotonic_ns": result["computed_monotonic_ns"],
             "gravity_max_age_s": float(self.gravity_config["hold_last_valid_max_age_s"]),
             "gravity_model_tau_nm": list(ff.tau_ff_target_nm),
+            "gravity_model_q_rad": list(result["q_actual_rad"]),
             "reference_limits": {"lower_rad": self.lower, "upper_rad": self.upper},
             "feedback_q_rad": q_actual, "sample_id": sample_id, "motion_epoch": epoch,
             "feedback_monotonic_ns": feedback_monotonic_ns or time.monotonic_ns(),
