@@ -180,9 +180,13 @@ class HardwareTxOwner:
             epoch = int(command.get("epoch", self._epoch))
         now_ns = time.monotonic_ns()
         with self._cpv_result_changed:
+            previous = self._cpv_mailbox
+            if ("_native_freshness" in command and previous is not None
+                    and ("_native_freshness" not in previous
+                         or (previous.get("native_braking") and not command.get("native_braking")))):
+                raise ServoWriteRevoked("native motion cannot replace pending safety or Python reference")
             self._cpv_revision += 1
             revision = self._cpv_revision
-            previous = self._cpv_mailbox
             if previous is not None:
                 previous_revision = int(previous["mailbox_revision"])
                 self._cpv_superseded_count += 1
@@ -211,6 +215,20 @@ class HardwareTxOwner:
             self._cpv_result_changed.notify_all()
         self._wake.set()
         return {"status": "pending", "mailbox_revision": revision, "published_monotonic_ns": entry["published_monotonic_ns"]}
+
+    def publish_native_reference(self, command, *, expires_perf_ns, feedback_perf_ns, feedback_ttl_ns,
+                                 execute_guard):
+        """Queue an already integrated reference for the sole SDK owner."""
+        if not callable(execute_guard) or not execute_guard():
+            raise ServoWriteRevoked("native reference lacks write authority")
+        expiry = (int(expires_perf_ns), int(feedback_perf_ns), int(feedback_ttl_ns))
+        return self.publish_cpv({**command, "_native_freshness": expiry}, execute_guard=execute_guard)
+
+    @staticmethod
+    def _native_reference_fresh(freshness):
+        expires, feedback, ttl = freshness
+        now = time.perf_counter_ns()
+        return 0 < feedback <= now <= expires and 0 <= now - feedback <= ttl
 
     def wait_cpv_result(self, mailbox_revision: int, timeout_s: float) -> dict[str, Any]:
         """Bounded barrier for a mode handoff; never used by steady tracking."""
@@ -483,14 +501,18 @@ class HardwareTxOwner:
         started_ns = time.monotonic_ns()
         started_perf_ns = time.perf_counter_ns()
         try:
+            native = entry.get("_native_freshness")
             with self._epoch_lock:
                 valid_epoch = int(entry["epoch"]) == self._epoch and self._exclusive_category is None
+                if native is not None:
+                    valid_epoch = valid_epoch and self._pending_epoch is None
                 # Only explicit revocations advance this barrier, not incoming
                 # TCP generations. A newer input may still be solving.
                 generation_barrier = self._cpv_generation_barrier.get(int(entry["epoch"]), -1)
             guard = entry.get("execute_guard")
             if (not valid_epoch or int(entry.get("target_generation", -1)) < generation_barrier
-                    or (callable(guard) and not guard())):
+                    or (callable(guard) and not guard())
+                    or (native is not None and not self._native_reference_fresh(native))):
                 raise ServoWriteRevoked("CPV mailbox command revoked before SDK dispatch")
             values = [float(value) for value in entry["joint_target_rad"]]
             if not all(math.isfinite(value) for value in values):
@@ -516,7 +538,26 @@ class HardwareTxOwner:
             final_gate_limited = False
             reference_candidate = None
             cpv_candidate = None
-            if output_mode == "impedance":
+            if native is not None:
+                velocity = [float(value) for value in entry["joint_velocity_rad_s"]]
+                limits = (entry["impedance_command"]["reference_limits"] if output_mode == "impedance"
+                          else entry["cpv_reference"])
+                speed = float(entry["max_joint_speed_rad_s"])
+                if (entry.get("gate_ok") is not True or len(velocity) != 7
+                        or not math.isfinite(speed) or speed <= 0
+                        or any(not math.isfinite(v) or abs(v) > speed for v in velocity)
+                        or any(not lo <= q <= hi for lo, q, hi in
+                               zip(limits["lower_rad"], values, limits["upper_rad"], strict=True))):
+                    raise RuntimeError("native reference rejected by sender limits")
+                if (getattr(self, "_osc_last_was_native", False) and previous_target is not None
+                        and self._osc_last_output_epoch == int(entry["epoch"])):
+                    elapsed = (started_perf_ns - self._cpv_last_started_perf_ns) / 1e9
+                    if elapsed <= 0 or any(abs(q - prior) > speed * elapsed + 1e-9
+                                           for q, prior in zip(values, previous_target, strict=True)):
+                        raise RuntimeError("native position step exceeds the SDK dispatch interval limit")
+                if output_mode == "impedance" and self._impedance_failed_epoch == int(entry["epoch"]):
+                    raise RuntimeError("MIT batch failure latched; requires mode handoff")
+            elif output_mode == "impedance":
                 if self._impedance_failed_epoch == int(entry["epoch"]):
                     raise RuntimeError("MIT batch failure latched; requires mode handoff")
                 from motion.osc_impedance_reference import ImpedanceReference
@@ -588,6 +629,8 @@ class HardwareTxOwner:
                         barrier = self._cpv_stop_generation_barrier if batch_started else self._cpv_generation_barrier
                         if generation < barrier.get(epoch, -1):
                             return False
+                        if not batch_started and native is not None and not self._native_reference_fresh(native):
+                            return False
                         batch_started = True
                         return True
                 sdk_call_perf_ns = time.perf_counter_ns() if self.servo_timing_trace is not None else None
@@ -598,6 +641,13 @@ class HardwareTxOwner:
                         raise RuntimeError("MIT partial batch revoked; reference not committed") from exc
                     raise ServoWriteRevoked(str(exc)) from exc
             else:
+                if native is not None:
+                    with self._epoch_lock:
+                        still_authorized = (int(entry["epoch"]) == self._epoch and self._pending_epoch is None
+                                            and self._exclusive_category is None and int(entry["target_generation"])
+                                            >= self._cpv_generation_barrier.get(int(entry["epoch"]), -1))
+                    if not still_authorized or not guard() or not self._native_reference_fresh(native):
+                        raise ServoWriteRevoked("native CPV reference expired or was revoked before SDK dispatch")
                 sdk_call_perf_ns = time.perf_counter_ns() if self.servo_timing_trace is not None else None
                 result = self.backend.send_cpv_position(values)
             if isinstance(result, dict) and result.get("ok") is False:
@@ -618,13 +668,15 @@ class HardwareTxOwner:
                            "joint_target_rad": list(values), "joint_velocity_rad_s": list(velocity),
                            "final_gate_limited": final_gate_limited})
             result["dispatch_started_perf_ns"] = started_perf_ns
+            result["dispatch_finished_perf_ns"] = finished_perf_ns
             if self.servo_timing_trace is not None:
                 self.servo_timing_trace({
                     "record_type": "osc_send_timing",
                     "control_sample_id": entry.get("control_sample_id"),
                     "motion_epoch": entry["epoch"],
                     "mailbox_revision": revision,
-                    "reference_action": (reference_candidate or {}).get("action"),
+                    "reference_action": (command.get("reference_action") if native is not None and output_mode == "impedance"
+                                         else (reference_candidate or {}).get("action")),
                     "published_perf_ns": entry.get("published_perf_ns"),
                     "mailbox_ready_perf_ns": entry.get("mailbox_ready_perf_ns"),
                     "dispatch_started_perf_ns": started_perf_ns,
@@ -640,12 +692,13 @@ class HardwareTxOwner:
             if reference_candidate is not None:
                 self._impedance_reference.commit(reference_candidate)
                 result["impedance_reference"] = self._impedance_reference.snapshot()
+            if reference_candidate is not None or (native is not None and output_mode == "impedance"):
                 result["torque_diagnostics"] = command["torque_diagnostics"]
                 result["mit_capture"] = {
                     "sent_perf_ns": finished_perf_ns, "motion_epoch": int(entry["epoch"]),
                     "mailbox_revision": revision, "control_sample_id": entry.get("control_sample_id"),
                     "target_generation": entry.get("target_generation"),
-                    "reference_action": reference_candidate["action"],
+                    "reference_action": command.get("reference_action", "track"),
                     "q_des_rad": list(values), "v_des_rad_s": list(velocity),
                     "kp": command.get("kp"), "kd": command.get("kd"),
                     "tau_ff_nm": command.get("tau_ff_nm"),
@@ -664,6 +717,7 @@ class HardwareTxOwner:
                 if output_mode != "impedance":
                     self._impedance_reference = None
                 self._osc_last_output_mode, self._osc_last_output_epoch = output_mode, int(entry["epoch"])
+                self._osc_last_was_native = native is not None
                 self._cpv_last_success = dict(result); self._cpv_last_result = dict(result); self._cpv_results[revision] = dict(result)
                 self._trim_cpv_results(); self._cpv_result_changed.notify_all()
         except ServoWriteRevoked as exc:
