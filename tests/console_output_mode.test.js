@@ -47,6 +47,7 @@ function fixture(mode = "cpv") {
   let handler = async (url) => url === "/api/osc/state" ? app.state.osc : {};
   const snapshot = (active = true, sequence = 1, output = mode, id = "session-a") => ({
     state_sequence: sequence, output_mode: output,
+    impedance: { gravity_settings: { mount: "table" } },
     output_switch: { allowed: true, reason: null },
     session: active ? { id, state: "ACTIVE", client_id: "browser-test", execution_mode: "hardware" } : null,
     authority: { control_epoch: 1, servo_mode: "TRACKING", hardware_mode: "HOLD" },
@@ -150,13 +151,13 @@ for (const mode of ["cpv", "impedance"]) {
     const f = fixture(mode);
     await f.app.reanchorWebAdapter();
     const anchor = f.app.state.oscAnchor;
-    await f.app.selectOutputMode(mode);
+    await f.app.selectOutputMode(mode === "impedance" ? "table" : mode);
     assert.equal(f.requests.length, 0);
     f.route(async (url) => {
       if (url === "/api/osc/output-mode") throw new Error("HOLD required");
       return f.app.state.osc;
     });
-    await f.app.selectOutputMode(mode === "cpv" ? "impedance" : "cpv");
+    await f.app.selectOutputMode(mode === "cpv" ? "table" : "cpv");
     assert.equal(f.app.state.webAdapterActive, true);
     assert.equal(f.app.state.oscAnchor, anchor);
   });
@@ -167,7 +168,7 @@ for (const mode of ["cpv", "impedance"]) {
     f.app.state.keys.add("KeyW");
     const next = mode === "cpv" ? "impedance" : "cpv";
     f.route(async () => ({ state: f.snapshot(false, 2, next) }));
-    await f.app.selectOutputMode(next);
+    await f.app.selectOutputMode(next === "impedance" ? "table" : next);
     assert.equal(f.app.state.osc.output_mode, next);
     assert.equal(f.app.state.webAdapterActive, false);
     assert.equal(f.app.state.oscAnchor, null);
@@ -183,7 +184,8 @@ test("backend availability alone enables/disables mode buttons", () => {
     f.app.state.osc.output_switch.allowed = allowed;
     f.app.render();
     assert.equal(f.nodes.get("output-cpv").disabled, !allowed);
-    assert.equal(f.nodes.get("output-impedance").disabled, !allowed);
+    assert.equal(f.nodes.get("output-table").disabled, !allowed);
+    assert.equal(f.nodes.get("output-side").disabled, !allowed);
   }
 });
 
@@ -194,7 +196,7 @@ test("overview shows output mode while hardware feedback owns the age badge", ()
     f.app.state.osc.execution.feedback_age_s = .080;
     f.app.state.osc.session.execution_mode = "shadow";
     f.app.render();
-    assert.equal(f.nodes.get("output-mode-badge").textContent, mode === "cpv" ? "控制器 CPV" : "控制器 阻抗");
+    assert.equal(f.nodes.get("output-mode-badge").textContent, mode === "cpv" ? "CPV 控制" : "桌面安装 · 阻抗（−Z）");
     assert.equal(f.nodes.get("status-age").textContent, "反馈 3 ms");
     assert.equal(f.nodes.get("status-age").className, "badge ok");
     f.app.state.osc.session.execution_mode = "hardware";
@@ -210,7 +212,7 @@ test("overview shows output mode while hardware feedback owns the age badge", ()
 test("mode actions live in OSC card and collection uses the shared bilingual heading", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/console/index.html"), "utf8");
   const oscCard = html.slice(html.indexOf('<section class="panel osc-card"'), html.indexOf('<p id="tcp-reference-readout"'));
-  for (const id of ["output-cpv", "output-impedance", "output-mode-note"]) {
+  for (const id of ["output-cpv", "output-table", "output-side", "output-mode-note"]) {
     assert.ok(oscCard.includes(`id="${id}"`));
     assert.equal(html.split(`id="${id}"`).length - 1, 1);
   }
@@ -257,7 +259,7 @@ test("late intent rejection cannot restore a switched session's old safe target"
   const intent = deferred();
   f.route(async (url) => url === "/api/osc/command" ? intent.promise : { state: f.snapshot(false, 2, "impedance") });
   const sending = f.app.sendIntent();
-  await f.app.selectOutputMode("impedance");
+  await f.app.selectOutputMode("table");
   intent.resolve({ ok: false, state: f.snapshot(true, 1), result: {
     recoverable: true, safe_target_pose: f.snapshot().command.target_tcp,
   } });
@@ -290,7 +292,7 @@ test("a delayed poll cannot overwrite an authoritative switch response", async (
   const poll = deferred();
   f.route(async (url) => url === "/api/osc/state" ? poll.promise : { state: f.snapshot(false, 3, "impedance") });
   const refreshing = f.app.refresh(false);
-  await f.app.selectOutputMode("impedance");
+  await f.app.selectOutputMode("table");
   poll.resolve(f.snapshot(true, 2));
   await refreshing;
   assert.equal(f.app.state.osc.output_mode, "impedance");

@@ -415,6 +415,37 @@ def test_pico_anchor_requires_measured_tcp_feedback():
     assert value.snapshot()["orientation_calibration_status"] == "WAITING_FEEDBACK"
 
 
+def test_pico_grip_after_hardware_hold_uses_measured_fk_anchor():
+    value, broker = adapter()
+    broker._state["session"]["execution_mode"] = "hardware"
+    broker._state["diagnostics"] = {"trajectory_state": "HOLD_READY"}
+    broker._state["execution"]["measured_tcp_pose"] = None
+    calls = []
+    def measured_anchor(session_id, client_id):
+        calls.append((session_id, client_id))
+        return {"position_m": [0.3, 0.4, 0.5], "orientation_xyzw": [0, 0, 0, 1]}
+    broker.measured_hold_anchor = measured_anchor
+    frame = {"position_m": [1, 2, 3], "orientation_xyzw": [0, 0, 0, 1], "grip": True}
+    result = value.input_frame(frame)
+    assert result["accepted"]
+    assert calls == [("osc-1", "browser")]
+    assert value.snapshot()["anchor_tcp_source"] == "measured_hold_fk"
+    assert all(math.isclose(a, b) for a, b in zip(
+        broker.commands[-1]["payload"]["target_pose"]["position_m"], [0.3, 0.4, 0.5]))
+
+
+def test_pico_grip_does_not_move_when_hold_fk_is_unavailable():
+    value, broker = adapter()
+    broker._state["session"]["execution_mode"] = "hardware"
+    broker._state["diagnostics"] = {"trajectory_state": "HOLD_READY"}
+    broker._state["execution"]["measured_tcp_pose"] = None
+    broker.measured_hold_anchor = lambda *_: None
+    result = value.input_frame({"position_m": [1, 2, 3], "orientation_xyzw": [0, 0, 0, 1], "grip": True})
+    assert result["reason"] == "measured_tcp_pose_unavailable"
+    assert not value.snapshot()["anchor_active"]
+    assert broker.commands == []
+
+
 def test_pico_shadow_anchor_uses_current_command_tcp_when_measurement_is_unavailable():
     value, broker = adapter()
     broker._state["execution"] = {}

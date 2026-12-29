@@ -137,6 +137,24 @@ class DirectCpvTests(unittest.TestCase):
         self.assertEqual(published["joint_target_rad"], result["final_joint_target_rad"])
         self.assertEqual(published["max_joint_acceleration_rad_s2"], 2.0)
 
+    def test_hold_anchor_requires_fresh_feedback_and_matching_epoch(self):
+        self.servo.session["client_id"] = "pico"
+        self.servo.trajectory_state = "HOLD_READY"
+        self.servo._feedback_snapshot = lambda: {"joints": self.q, "age_s": 0,
+                                               "monotonic_ns": time.monotonic_ns()}
+        self.servo._current_tcp_pose = Mock(return_value=POSE)
+        self.assertEqual(self.servo.web_anchor("test", "pico"), POSE)
+        self.servo._feedback_snapshot = lambda: {"joints": self.q, "age_s": .2,
+                                               "monotonic_ns": time.monotonic_ns()}
+        self.assertIsNone(self.servo.web_anchor("test", "pico"))
+        self.servo._feedback_snapshot = lambda: {"joints": self.q, "age_s": 0,
+                                               "monotonic_ns": time.monotonic_ns()}
+        def handoff(_joints):
+            self.servo.motion_epoch += 1
+            return POSE
+        self.servo._current_tcp_pose = handoff
+        self.assertIsNone(self.servo.web_anchor("test", "pico"))
+
     def test_repeated_stop_does_not_reopen_confirmed_hold_or_demote_fault(self):
         for state in ('HOLD_READY', 'FAULT'):
             self.servo.trajectory_state = state

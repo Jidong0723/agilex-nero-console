@@ -1752,23 +1752,40 @@ class _OperationalSpaceServo:
         return result
 
     def web_anchor(self, session_id: str, client_id: str) -> dict | None:
-        """Read the TCP at the current hold position before a new gesture."""
+        """Read the measured TCP at HOLD for a fresh relative input anchor."""
         with self.lock:
             session = self.session or {}
             if (not self._session_active() or session.get("session_id") != session_id
                     or session.get("client_id") != client_id):
-                raise PermissionError("web OSC session changed")
+                raise PermissionError("OSC anchor session changed")
             if self.trajectory_state != "HOLD_READY":
                 return None
+            epoch = self.motion_epoch
+            stamp = None
             if session["execution_mode"] == "shadow":
                 joints = list(self.shadow_plant.q if self.impedance_output and self.shadow_plant
                               else self.shadow_joints)
             else:
                 sample = self._feedback_snapshot() or {}
-                if sample.get("age_s", math.inf) > float(self.limits.get("feedback_soft_stale_s", 0.06)):
+                age = sample.get("age_s")
+                freshness = float(self.limits.get("feedback_soft_stale_s", 0.06))
+                stamp = sample.get("fresh_received_at_monotonic_ns", sample.get("monotonic_ns"))
+                if not isinstance(age, (int, float)) or not 0 <= age <= freshness or type(stamp) is not int:
                     return None
-                joints = list(sample["joints"])
-        return self._current_tcp_pose(joints)
+                try:
+                    joints = _finite_vector(sample.get("joints"), 7, "anchor joint feedback")
+                except (TypeError, ValueError):
+                    return None
+        pose = self._current_tcp_pose(joints)
+        with self.lock:
+            session = self.session or {}
+            if (not self._session_active() or session.get("session_id") != session_id
+                    or session.get("client_id") != client_id or self.motion_epoch != epoch
+                    or self.trajectory_state != "HOLD_READY"):
+                return None
+            if stamp is not None and not 0 <= time.monotonic_ns() - stamp <= freshness * 1e9:
+                return None
+            return pose
 
     def request_web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:
         """Hold only the session that issued the web intent."""
@@ -2929,27 +2946,39 @@ class OscRuntime:
             with servo.lock:
                 if servo.session or servo.impedance_output is not None:
                     raise PermissionError("End the OSC session before changing impedance settings")
-            path = self._impedance_config_path
-            config = json.loads(path.read_text(encoding="utf-8-sig"))
-            config.update(gains)
-            if direction is not None:
-                config["gravity_compensation"]["base_gravity_direction"] = direction
-            settings = self._gravity_public(config)
-            if workspace_update is not None:
-                mount, workspace = workspace_update
-                if mount != settings["mount"]:
-                    raise PermissionError("安装方式已改变，请刷新后重新保存")
-                config.setdefault("workspace_by_mount", {})[mount] = workspace
-            workspace = self._workspace_for_mount(config, settings["mount"])
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(path)
-            with servo.lock:
-                self._gravity_settings = settings
-                servo.workspace_override = workspace
-                servo.workspace_settings_error = None
-                servo._bump_state()
-            return dict(settings)
+            return self._write_impedance_settings(gains, direction, workspace_update)
+
+    def _write_impedance_settings(self, gains, direction, workspace_update=None, commit_output=None):
+        servo = self._servo
+        path = self._impedance_config_path
+        previous = path.read_bytes()
+        config = json.loads(previous.decode("utf-8-sig"))
+        config.update(gains)
+        if direction is not None:
+            config["gravity_compensation"]["base_gravity_direction"] = direction
+        settings = self._gravity_public(config)
+        if workspace_update is not None:
+            mount, workspace = workspace_update
+            if mount != settings["mount"]:
+                raise PermissionError("安装方式已改变，请刷新后重新保存")
+            config.setdefault("workspace_by_mount", {})[mount] = workspace
+        workspace = self._workspace_for_mount(config, settings["mount"])
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+        if commit_output is not None:
+            try:
+                commit_output()
+            except Exception:
+                temporary.write_bytes(previous)
+                temporary.replace(path)
+                raise
+        with servo.lock:
+            self._gravity_settings = settings
+            servo.workspace_override = workspace
+            servo.workspace_settings_error = None
+            servo._bump_state()
+        return dict(settings)
 
     def start(self) -> None: self._receiver.start()
 
@@ -2999,9 +3028,13 @@ class OscRuntime:
                 "impedance": {**(servo.impedance_output.diagnostics() if servo.impedance_output else {"loaded": False}),
                               "gravity_settings": dict(self._gravity_settings)}}
 
-    def select_output_mode(self, mode: str, client_id: str, stop_hardware, *, handoff_lock=None, switch_guard=None) -> dict[str, Any]:
+    def select_output_mode(self, mode: str, client_id: str, stop_hardware, *, handoff_lock=None,
+                           switch_guard=None, mount=None) -> dict[str, Any]:
         from motion.osc_output import OutputSelection
         mode = OutputSelection.validate(mode)
+        mounts = {"table": [0., 0., -1.], "side": [-1., 0., 0.]}
+        if mount is not None and (mode != "impedance" or not isinstance(mount, str) or mount not in mounts):
+            raise ValueError("请选择桌面或侧面安装的阻抗控制")
         servo = self._servo
         # Match start_session's lock order: session transition before hardware
         # handoff. Reversing this order can deadlock a concurrent mode choice
@@ -3015,7 +3048,8 @@ class OscRuntime:
                     raise PermissionError(switch["reason"])
                 if servo.session and servo.session.get("client_id") != client_id:
                     raise PermissionError("OSC session is owned by another client")
-                if mode == servo.output_selection.mode:
+                mount_change = mount is not None and (self._gravity_settings or {}).get("mount") != mount
+                if mode == servo.output_selection.mode and not mount_change:
                     if servo.output_selection.error:
                         servo.output_selection.save(mode)
                         servo._bump_state()
@@ -3030,8 +3064,12 @@ class OscRuntime:
                 if not result.get("ok"):
                     raise RuntimeError(f"OSC output switch hardware exit failed: {result}")
             with servo.lock:
-                servo.output_selection.save(mode)
-                servo._bump_state()
+                if mount_change:
+                    self._write_impedance_settings({}, mounts[mount],
+                                                   commit_output=lambda: servo.output_selection.save(mode))
+                else:
+                    servo.output_selection.save(mode)
+                    servo._bump_state()
             return self.status()
     def fast_status(self) -> dict[str, Any]: return self._servo.fast_status()
     def target_pose(self) -> dict[str, list[float]] | None: return self._servo._public_target_pose()

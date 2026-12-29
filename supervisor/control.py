@@ -1773,7 +1773,7 @@ class OperationalSpaceController:
                 reason = "hardware is not settled; HOLD first"
         return {**result, "allowed": reason is None, "reason": reason}
 
-    def osc_output_mode(self, mode: str, client_id: str) -> dict[str, Any]:
+    def osc_output_mode(self, mode: str, client_id: str, mount=None) -> dict[str, Any]:
         if not str(client_id).strip():
             raise ValueError("client_id is required")
         def switch_guard():
@@ -1783,7 +1783,7 @@ class OperationalSpaceController:
         switch_guard()
         self._osc.select_output_mode(mode, client_id,
             lambda: self.handoff_to_console("OSC output mode switch"),
-            handoff_lock=self._handoff_lock, switch_guard=switch_guard)
+            handoff_lock=self._handoff_lock, switch_guard=switch_guard, **({"mount": mount} if mount is not None else {}))
         return {"ok": True, "state": self.osc_state()}
 
     def _guard_impedance_settings(self) -> None:

@@ -116,6 +116,9 @@ class OscClient:
             session_id, client_id, sequence, target_pose, web_context=context)
 
     def web_anchor(self, session_id: str, client_id: str) -> dict | None:
+        return self.measured_hold_anchor(session_id, client_id)
+
+    def measured_hold_anchor(self, session_id: str, client_id: str) -> dict | None:
         return self._broker.osc_web_anchor(session_id, client_id)
 
     def web_hold(self, session_id: str, client_id: str, reason: str) -> dict[str, Any]:

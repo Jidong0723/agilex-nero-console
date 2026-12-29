@@ -57,7 +57,7 @@
     </section>
 
     <section class="panel osc-card" aria-label="Operational Space Controller">
-      <div class="osc-card-head"><div><p class="section-label">OPERATIONAL SPACE CONTROLLER</p><h2>操作空间控制器</h2></div><div class="osc-output-actions" role="group" aria-label="OSC 输出模式"><button id="output-cpv" class="button" type="button" aria-pressed="true">CPV 控制</button><button id="output-impedance" class="button" type="button" aria-pressed="false">阻抗控制</button></div></div>
+      <div class="osc-card-head"><div><p class="section-label">OPERATIONAL SPACE CONTROLLER</p><h2>操作空间控制器</h2></div><div class="osc-output-actions" role="group" aria-label="OSC 输出模式"><button id="output-cpv" class="button" type="button" aria-pressed="true">CPV 控制</button><button id="output-table" class="button" type="button" aria-pressed="false">桌面安装 · 阻抗（−Z）</button><button id="output-side" class="button" type="button" aria-pressed="false">侧面安装 · 阻抗（−X）</button></div></div>
       <p id="output-mode-note" class="note">仅在停稳后选择，下一次启动生效；不会自动运动。</p>
       <div class="layer-strip" aria-label="OSC 控制层级">
       <article class="layer-card supervisor-layer"><div class="layer-index">01</div><div class="layer-copy"><p class="layer-name">CONTROL SUPERVISOR</p><h2>控制监督</h2><p>会话 · 停车 · 模式 · 故障</p></div><div class="layer-value"><span>阶段</span><strong id="phase-result">等待会话</strong></div></article>
@@ -87,10 +87,6 @@
         <h3>阻抗控制</h3>
         <p>结束遥操并进入无故障的 HOLD 后可保存。设置在下次开启阻抗时生效。</p>
         <p id="gravity-settings" class="result">等待重力配置</p>
-        <div class="button-row">
-          <button id="gravity-table" class="button" type="button" aria-pressed="false" disabled>桌面安装（−Z）</button>
-          <button id="gravity-side" class="button" type="button" aria-pressed="false" disabled>侧面安装（−X）</button>
-        </div>
         <form id="impedance-gains-form">
           <p>同一组增益应用于 J1–J7。</p>
           <div class="button-row">
@@ -132,6 +128,6 @@
   <script src="inference_help.js?v=20261012-connection-v3"></script>
   <script src="inference_panel.js?v=20261012-connection-v3"></script>
   <script src="inference_startup.js?v=20261011-startup-v1"></script>
-  <script src="app.js?v=workspace-mount-orbit-v1"></script>
+  <script src="app.js?v=impedance-mount-selection-v1"></script>
 </body>
 </html>

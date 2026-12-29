@@ -428,14 +428,23 @@
     return true;
   }
 
-  async function selectOutputMode(mode) {
+  function selectedOutput(osc) {
+    return osc.output_mode === "impedance" ? osc.impedance?.gravity_settings?.mount : "cpv";
+  }
+
+  const outputLabels = { cpv: "CPV 控制", table: "桌面安装 · 阻抗（−Z）", side: "侧面安装 · 阻抗（−X）" };
+
+  async function selectOutputMode(choice) {
     if (state.outputModeBusy || !state.osc?.output_switch?.allowed) return;
-    if (mode === state.osc.output_mode && !state.osc.output_switch.selection_error) return;
+    if (!Object.hasOwn(outputLabels, choice)) return;
+    if (choice === selectedOutput(state.osc) && !state.osc.output_switch.selection_error) return;
+    const body = choice === "cpv" ? { mode: "cpv", client_id: clientId }
+      : { mode: "impedance", mount: choice, client_id: clientId };
     const generation = ++state.requestGeneration;
     state.outputModeBusy = true;
     render();
     try {
-      const result = await api("/api/osc/output-mode", "POST", { mode, client_id: clientId }, 10000);
+      const result = await api("/api/osc/output-mode", "POST", body, 10000);
       if (generation !== state.requestGeneration) return;
       updateOscState(result.state);
       render();
@@ -980,12 +989,6 @@
     const canSave = !impedanceSettingsSaving && session().state === "IDLE"
       && authority?.hardware_mode === "HOLD" && ["HOLDING", "SUSPENDED"].includes(authority.servo_mode)
       && authority.feedback_fresh && authority.safety_state === "NORMAL";
-    for (const mount of ["table", "side"]) {
-      const button = $(`gravity-${mount}`);
-      const selected = settings?.mount === mount;
-      button.setAttribute("aria-pressed", String(selected));
-      button.disabled = !canSave || selected;
-    }
     const gainsAvailable = impedanceGainKeys.every(key => Array.isArray(settings?.[key]) && settings[key].length === 7);
     for (const key of impedanceGainKeys) {
       const input = $(`impedance-${key}`);
@@ -1347,19 +1350,19 @@
     }
     const osc = state.osc || {};
     const outputSwitch = osc.output_switch || {};
-    for (const mode of ["cpv", "impedance"]) {
+    for (const mode of Object.keys(outputLabels)) {
       const button = $(`output-${mode}`);
       if (!button) continue;
       button.disabled = state.outputModeBusy || !outputSwitch.allowed;
-      button.setAttribute("aria-pressed", String((osc.output_mode || "cpv") === mode));
-      button.classList.toggle("primary", (osc.output_mode || "cpv") === mode);
+      button.setAttribute("aria-pressed", String(selectedOutput(osc) === mode));
+      button.classList.toggle("primary", selectedOutput(osc) === mode);
       button.title = outputSwitch.reason || "选择下一次启动的输出模式，不自动运动";
     }
     const mitVelocity = osc.transport?.last_cpv_dispatch?.mit_sent_reference?.v_des_rad_s;
     const mitTracking = osc.output_mode === "impedance" && osc.diagnostics?.trajectory_state === "RUNNING"
       && mitVelocity?.length === 7 && mitVelocity.every(Number.isFinite);
     if ($("output-mode-note")) $("output-mode-note").textContent =
-      `当前选择：${osc.output_mode === "impedance" ? "阻抗控制" : "原控制 CPV"}。` +
+      `当前选择：${outputLabels[selectedOutput(osc)] || "阻抗控制（请选择安装方式）"}。` +
       (outputSwitch.reason || "停稳后可选择；切换结束旧会话，再次连接时从实测姿态启动。") +
       (mitTracking ? ` MIT 最近一批 |v_des| 最大值：${Math.max(...mitVelocity.map(Math.abs)).toFixed(3)} rad/s。` : "") +
       (outputSwitch.selection_error ? ` ${outputSwitch.selection_error}` : "");
@@ -1384,7 +1387,7 @@
     badge("osc-mode", modeLabel, current.state === "ACTIVE" && isShadowSession(current) ? "ok" : current.state === "ACTIVE" ? "warn" : "neutral");
     badge("session-state", current.state || "IDLE", current.state === "ACTIVE" ? "ok" : "neutral");
     const hardwareControlActive = current.state === "ACTIVE" && !isShadowSession(current);
-    badge("output-mode-badge", `控制器 ${osc.output_mode === "impedance" ? "阻抗" : "CPV"}`, hardwareControlActive ? "warn" : "ok");
+    badge("output-mode-badge", outputLabels[selectedOutput(osc)] || "阻抗控制（请选择安装方式）", hardwareControlActive ? "warn" : "ok");
     badge("safety-state", `安全 ${broker.safety_state || diagnostic.trajectory_state || "--"}`, broker.safety_state === "FAULT" ? "fault" : "neutral");
     badge("writer-state", `Writer ${broker.arm_writer || "--"}`, broker.arm_writer === "SERVO" ? "ok" : "neutral");
     badge("servo-state", `Servo ${broker.servo_mode || "--"}`, broker.servo_mode === "TRACKING" ? "ok" : "neutral");
@@ -1856,8 +1859,6 @@
   for (const key of impedanceGainKeys) {
     $(`impedance-${key}`).oninput = () => editedImpedanceGains.add(key);
   }
-  $("gravity-table").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [0, 0, -1] });
-  $("gravity-side").onclick = () => saveImpedanceSettings("/api/osc/base-gravity", { direction: [-1, 0, 0] });
   $("workspace-form")?.addEventListener("input", () => { workspaceEdited = true; });
   $("workspace-form")?.addEventListener("submit", event => {
     event.preventDefault();
@@ -1902,7 +1903,7 @@
     }
     render();
   });
-  for (const mode of ["cpv", "impedance"]) {
+  for (const mode of Object.keys(outputLabels)) {
     $(`output-${mode}`)?.addEventListener("click", () => selectOutputMode(mode));
   }
   $("right-mode")?.addEventListener("change", () => {

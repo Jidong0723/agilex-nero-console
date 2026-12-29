@@ -207,6 +207,7 @@ class PicoInputAdapter:
         self._orientation_calibration_status = "DIRECT_MAPPING"
         self._orientation_calibrated_at: float | None = None
         self._anchor_generation = 0
+        self._anchor_request_revision = 0
         self._pending_anchor: dict[str, Any] | None = None
         self._sequence = 0
         self._connection_stop = threading.Event()
@@ -667,8 +668,13 @@ class PicoInputAdapter:
 
     def anchor_begin(self, pose: dict[str, Any], activate_clutch: bool = True) -> dict[str, Any]:
         position, orientation = _vector(pose.get("position_m"), 3, "controller position"), _normalise(_vector(pose.get("orientation_xyzw"), 4, "controller orientation"))
+        with self.lock:
+            binding = (self._session_id, self._client_id)
+            self._anchor_request_revision += 1
+            request_revision = self._anchor_request_revision
         osc = self.osc.state()
-        if not self._osc_hold_ready() and str((osc.get("diagnostics") or {}).get("trajectory_state") or "") == "BRAKING":
+        trajectory_state = (osc.get("diagnostics") or {}).get("trajectory_state")
+        if trajectory_state == "BRAKING":
             with self.lock:
                 self._pending_anchor = dict(pose)
                 self.state.update({"state": "WAITING_HOLD", "anchor_active": False, "clutch_signal": False,
@@ -679,6 +685,14 @@ class PicoInputAdapter:
         session = osc.get("session") or {}
         tcp = execution.get("measured_tcp_pose")
         tcp_source = "measured_tcp_pose"
+        if not isinstance(tcp, dict) and session.get("execution_mode") == "hardware" and trajectory_state == "HOLD_READY":
+            read_anchor = getattr(self.osc, "measured_hold_anchor", None)
+            if callable(read_anchor) and all(binding):
+                try:
+                    tcp = read_anchor(*binding)
+                except (PermissionError, RuntimeError):
+                    tcp = None
+                tcp_source = "measured_hold_fk"
         if not isinstance(tcp, dict) and str(session.get("execution_mode") or "shadow") == "shadow":
             # Shadow mode may not expose a physical measured TCP. The OSC
             # command target is the current simulated TCP reference and is a
@@ -696,6 +710,9 @@ class PicoInputAdapter:
                     "reason": "measured_tcp_pose_unavailable",
                     "message": "等待机械臂位姿，无法初始化位置锚点"}
         with self.lock:
+            if request_revision != self._anchor_request_revision or binding != (self._session_id, self._client_id):
+                return {"ok": True, "type": "anchor_begin", "accepted": False, "anchor_active": False,
+                        "recoverable": True, "reason": "anchor_request_superseded"}
             self._pending_anchor = None
             self._anchor_generation += 1
             self._anchor_controller = {"position_m": position, "orientation_xyzw": orientation}
@@ -973,6 +990,7 @@ class PicoInputAdapter:
 
     def stop(self, reason: str) -> dict[str, Any]:
         with self.lock:
+            self._anchor_request_revision += 1
             self._anchor_controller = self._anchor_tcp = None
             self._absolute_position_offset = None
             self._orientation_correction = [0.0, 0.0, 0.0, 1.0]

@@ -1395,7 +1395,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 return self._json_ok(self.runtime.require_adapters().web.intent(body))
             if self.path == "/api/osc/output-mode":
                 return self._json_ok(self.broker.osc_output_mode(
-                    str(body.get("mode", "")), str(body.get("client_id", ""))))
+                    str(body.get("mode", "")), str(body.get("client_id", "")),
+                    **({"mount": body["mount"]} if "mount" in body else {})))
             if self.path == "/api/osc/base-gravity":
                 return self._json_ok(self.broker.osc_set_base_gravity(body.get("direction")))
             if self.path == "/api/osc/workspace":

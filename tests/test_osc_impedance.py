@@ -238,6 +238,27 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.runtime.configure_workspace("side", [-.3, -.3, .1], [.3, .3, .5], **kwargs)
 
+    def test_output_choice_changes_mount_and_workspace_even_with_same_mode(self):
+        self.runtime.select_output_mode("impedance", "test", self.exit, mount="table")
+        self.runtime.configure_workspace("table", [-.2, -.2, .1], [.2, .2, .4],
+                                         handoff_lock=threading.RLock(), guard=lambda: None)
+        self.runtime.select_output_mode("impedance", "test", self.exit, mount="side")
+        status = self.runtime.output_status()
+        self.assertEqual(status["output_mode"], "impedance")
+        self.assertEqual(status["impedance"]["gravity_settings"]["base_gravity_direction"], [-1., 0., 0.])
+        self.runtime._load_mount_settings()
+        self.assertEqual(self.runtime.output_status()["impedance"]["gravity_settings"]["mount"], "side")
+        self.runtime.select_output_mode("impedance", "test", self.exit, mount="table")
+        self.assertEqual(self.servo._active_workspace()["min_xyz_m"], [-.2, -.2, .1])
+
+    def test_failed_mode_persistence_rolls_back_mount(self):
+        before = self.runtime._impedance_config_path.read_bytes()
+        with patch.object(self.servo.output_selection, "save", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                self.runtime.select_output_mode("impedance", "test", self.exit, mount="side")
+        self.assertEqual(self.runtime._impedance_config_path.read_bytes(), before)
+        self.assertEqual(self.runtime.output_status()["output_mode"], "cpv")
+
     def test_corrupt_config_falls_back_to_cpv_with_reason(self):
         selection = self.servo.output_selection
         selection.path.parent.mkdir(exist_ok=True)
@@ -784,7 +805,8 @@ class InterfaceTests(unittest.TestCase):
             with urlopen(base + "/", timeout=2) as response:
                 page = response.read().decode("utf-8")
                 self.assertIn('id="output-cpv"', page)
-                self.assertIn('id="output-impedance"', page)
+            self.assertIn('id="output-table"', page)
+            self.assertIn('id="output-side"', page)
             controller.supervisor.transition(ArmWriter.SERVO, ServoMode.TRACKING, "test")
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(base + "/api/osc/output-mode", data=body,
